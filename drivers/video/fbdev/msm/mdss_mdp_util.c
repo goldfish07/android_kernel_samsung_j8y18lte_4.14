@@ -19,6 +19,7 @@
 #include <linux/spinlock.h>
 #include <linux/types.h>
 #include <linux/major.h>
+#include <linux/of.h>
 #include <media/msm_media_info.h>
 
 #include <linux/dma-buf.h>
@@ -944,12 +945,15 @@ static int mdss_mdp_put_img(struct mdss_mdp_img_data *data, bool rotator,
 			data->mapped = false;
 		}
 		if (!data->skip_detach) {
-			dma_buf_unmap_attachment(data->srcp_attachment,
-				data->srcp_table,
-				mdss_smmu_dma_data_direction(dir));
+			if (data->srcp_table)
+				dma_buf_unmap_attachment(data->srcp_attachment,
+					data->srcp_table,
+					mdss_smmu_dma_data_direction(dir));
 			dma_buf_detach(data->srcp_dma_buf,
 					data->srcp_attachment);
 			dma_buf_put(data->srcp_dma_buf);
+			data->srcp_table = NULL;
+			data->srcp_attachment = NULL;
 				data->srcp_dma_buf = NULL;
 		}
 	} else if (data->flags & MDP_SECURE_DISPLAY_OVERLAY_SESSION) {
@@ -1019,21 +1023,27 @@ static int mdss_mdp_get_img(struct msmfb_data *img,
 				mdss_smmu_dma_buf_attach(data->srcp_dma_buf,
 							 dev, domain);
 			if (IS_ERR_OR_NULL(data->srcp_attachment)) {
-				ret = PTR_ERR(data->srcp_attachment);
+				ret = PTR_ERR_OR_ZERO(data->srcp_attachment) ?: -ENODEV;
 				pr_err("error during dma buf attach\n");
 				goto err_put;
 			}
 
-
 			data->srcp_attachment->dma_map_attrs |=
 					DMA_ATTR_DELAYED_UNMAP;
 
-			data->srcp_table =
-				dma_buf_map_attachment(data->srcp_attachment,
-				mdss_smmu_dma_data_direction(dir));
-			if (IS_ERR(data->srcp_table)) {
-				ret = PTR_ERR(data->srcp_table);
-				goto err_detach;
+			/* Before the J8 display attaches, DMA would return a PA. */
+			if (domain == MDSS_IOMMU_DOMAIN_UNSECURE &&
+			    of_machine_is_compatible("samsung,j8y18lte") &&
+			    !mdata->mdss_util->iommu_attached()) {
+				data->srcp_table = NULL;
+			} else {
+				data->srcp_table =
+					dma_buf_map_attachment(data->srcp_attachment,
+					mdss_smmu_dma_data_direction(dir));
+				if (IS_ERR(data->srcp_table)) {
+					ret = PTR_ERR(data->srcp_table);
+					goto err_detach;
+				}
 			}
 
 			data->addr = 0;
@@ -1132,6 +1142,17 @@ static int mdss_mdp_map_buffer(struct mdss_mdp_img_data *data, bool rotator,
 		return 0;
 
 	if (!IS_ERR_OR_NULL(data->srcp_dma_buf)) {
+		if (!data->srcp_table) {
+			if (!mdss_res->mdss_util->iommu_attached())
+				return -EAGAIN;
+
+			table = dma_buf_map_attachment(data->srcp_attachment,
+					mdss_smmu_dma_data_direction(dir));
+			if (IS_ERR(table))
+				return PTR_ERR(table);
+			data->srcp_table = table;
+		}
+
 		if (mdss_res->mdss_util->iommu_attached() &&
 			(mdss_mdp_is_map_needed(mdata, data))) {
 			domain = mdss_smmu_get_domain_type(data->flags,
@@ -1177,10 +1198,7 @@ static int mdss_mdp_map_buffer(struct mdss_mdp_img_data *data, bool rotator,
 	return ret;
 
 err_unmap:
-	dma_buf_unmap_attachment(data->srcp_attachment, data->srcp_table,
-		mdss_smmu_dma_data_direction(dir));
-	dma_buf_detach(data->srcp_dma_buf, data->srcp_attachment);
-	dma_buf_put(data->srcp_dma_buf);
+	mdss_mdp_put_img(data, rotator, dir);
 	return ret;
 }
 
@@ -1239,8 +1257,10 @@ void mdss_mdp_data_free(struct mdss_mdp_data *data, bool rotator, int dir)
 	int i;
 
 	mdss_iommu_ctrl(1);
-	for (i = 0; i < data->num_planes && data->p[i].len; i++)
-		mdss_mdp_put_img(&data->p[i], rotator, dir);
+	for (i = 0; i < data->num_planes; i++) {
+		if (data->p[i].len || data->p[i].srcp_dma_buf)
+			mdss_mdp_put_img(&data->p[i], rotator, dir);
+	}
 	memset(&data->p, 0, sizeof(struct mdss_mdp_img_data) * MAX_PLANES);
 	mdss_iommu_ctrl(0);
 

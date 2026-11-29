@@ -32,6 +32,7 @@
 #include "mdss.h"
 #include "mdss_mdp.h"
 #include "mdss_smmu.h"
+#include <linux/pstore_ram.h>
 #include "mdss_debug.h"
 
 #define SZ_4G 0xF0000000
@@ -187,7 +188,9 @@ static int mdss_smmu_attach_v2(struct mdss_data_type *mdata)
 		mdss_smmu = mdss_smmu_get_cb(i);
 		if (mdss_smmu && mdss_smmu->dev) {
 			if (!mdss_smmu->handoff_pending) {
+				j8_store_frame_stage("MDSS enable context power");
 				rc = mdss_smmu_enable_power(mdss_smmu, true);
+				j8_store_frame_stage("MDSS context power returned");
 				if (rc) {
 					pr_err("power enable failed - domain:[%d] rc:%d\n",
 						i, rc);
@@ -197,8 +200,10 @@ static int mdss_smmu_attach_v2(struct mdss_data_type *mdata)
 			mdss_smmu->handoff_pending = false;
 
 			if (!mdss_smmu->domain_attached) {
+				j8_store_frame_stage("MDSS attach DMA context to IOMMU");
 				rc = arm_iommu_attach_device(mdss_smmu->dev,
 						mdss_smmu->mmu_mapping);
+				j8_store_frame_stage("MDSS DMA context attach returned");
 				if (rc) {
 					pr_err("iommu attach device failed for domain[%d] with err:%d\n",
 						i, rc);

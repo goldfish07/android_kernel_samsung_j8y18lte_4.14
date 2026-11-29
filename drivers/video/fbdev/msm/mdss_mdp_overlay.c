@@ -24,6 +24,7 @@
 #include <linux/delay.h>
 #include <linux/msm_mdp.h>
 #include <linux/memblock.h>
+#include <linux/pstore_ram.h>
 #include <linux/sort.h>
 #include <linux/kmemleak.h>
 #include <linux/kthread.h>
@@ -2878,6 +2879,7 @@ int mdss_mdp_overlay_kickoff(struct msm_fb_data_type *mfd,
 
 	mutex_lock(&mdp5_data->ov_lock);
 	ctl->bw_pending = 0;
+	j8_store_frame_stage("MDSS start overlay");
 	ret = mdss_mdp_overlay_start(mfd);
 	if (ret) {
 		pr_err("unable to start overlay %d (%d)\n", mfd->index, ret);
@@ -2887,6 +2889,7 @@ int mdss_mdp_overlay_kickoff(struct msm_fb_data_type *mfd,
 		return ret;
 	}
 
+	j8_store_frame_stage("MDSS enable display IOMMU");
 	ret = mdss_iommu_ctrl(1);
 	if (IS_ERR_VALUE((unsigned long)ret)) {
 		pr_err("iommu attach failed rc=%d\n", ret);
@@ -2939,6 +2942,7 @@ int mdss_mdp_overlay_kickoff(struct msm_fb_data_type *mfd,
 		ctl->ops.pre_programming(ctl);
 
 	ATRACE_BEGIN("sspp_programming");
+	j8_store_frame_stage("MDSS program source pipes");
 	ret = __overlay_queue_pipes(mfd);
 	ATRACE_END("sspp_programming");
 
@@ -2957,6 +2961,7 @@ int mdss_mdp_overlay_kickoff(struct msm_fb_data_type *mfd,
 		ATRACE_END("wb_kickoff");
 	} else {
 		ATRACE_BEGIN("display_commit");
+		j8_store_frame_stage("MDSS begin display commit");
 		commit_cb.commit_cb_fnc = mdss_mdp_commit_cb;
 		commit_cb.data = mfd;
 		ret = mdss_mdp_display_commit(mdp5_data->ctl, NULL,
@@ -2982,7 +2987,9 @@ int mdss_mdp_overlay_kickoff(struct msm_fb_data_type *mfd,
 	mdss_mdp_overlay_update_pm(mdp5_data);
 
 	ATRACE_BEGIN("display_wait4comp");
+	j8_store_frame_stage("MDSS wait for frame completion");
 	ret = mdss_mdp_display_wait4comp(mdp5_data->ctl);
+	j8_store_frame_stage("MDSS frame wait returned");
 	ATRACE_END("display_wait4comp");
 	mdss_mdp_splash_cleanup(mfd, true);
 

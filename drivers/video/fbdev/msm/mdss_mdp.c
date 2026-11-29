@@ -40,7 +40,11 @@
 #include <linux/semaphore.h>
 #include <linux/uaccess.h>
 #include <linux/clk.h>
+#ifdef CONFIG_COMMON_CLK_MSM
+#include <linux/clk/msm-clk.h>
+#else
 #include <linux/clk/qcom.h>
+#endif
 #include <linux/irqdomain.h>
 #include <linux/irq.h>
 
@@ -56,6 +60,7 @@
 #include "mdss_debug.h"
 #include "mdss_mdp_debug.h"
 #include "mdss_smmu.h"
+#include <linux/pstore_ram.h>
 
 #include "mdss_mdp_trace.h"
 
@@ -1453,8 +1458,11 @@ int mdss_iommu_ctrl(int enable)
 		 * finished handoff, as it may still be working with phys addr
 		 */
 		if (!mdata->iommu_attached && !mdata->handoff_pending) {
+			j8_store_frame_stage("MDSS vote for display bandwidth");
 			mdss_bus_rt_bw_vote(true);
+			j8_store_frame_stage("MDSS attach display contexts");
 			rc = mdss_smmu_attach(mdata);
+			j8_store_frame_stage("MDSS display context attach returned");
 		}
 		mdata->iommu_ref_cnt++;
 	} else {
