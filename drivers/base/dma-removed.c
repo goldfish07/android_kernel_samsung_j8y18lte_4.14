@@ -209,7 +209,8 @@ void removed_sync_sg_for_device(struct device *dev,
 void *removed_remap(struct device *dev, void *cpu_addr, dma_addr_t handle,
 			size_t size, unsigned long attrs)
 {
-	return ioremap(handle, size);
+	/* PIL copies firmware into reserved DRAM with regular memory accesses. */
+	return ioremap_wc(handle, size);
 }
 
 void removed_unremap(struct device *dev, void *remapped_address, size_t size)

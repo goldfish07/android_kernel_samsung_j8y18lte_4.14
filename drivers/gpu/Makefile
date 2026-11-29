@@ -4,4 +4,8 @@
 obj-$(CONFIG_TEGRA_HOST1X)	+= host1x/
 obj-y			+= drm/ vga/
 obj-$(CONFIG_IMX_IPUV3_CORE)	+= ipu-v3/
+ifeq ($(J8_LEGACY_KGSL),1)
+obj-$(CONFIG_QCOM_KGSL) += msm_legacy/
+else
 obj-$(CONFIG_QCOM_KGSL) += msm/
+endif

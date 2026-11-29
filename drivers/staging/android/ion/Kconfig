@@ -63,3 +63,10 @@ config ION_DEFER_FREE_NO_SCHED_IDLE
 	  Choose this option to remove the SCHED_IDLE flag in case of defer free
 	  thereby increasing the priority of defer free thread.
 	  if you're not sure say Y here.
+
+config ION_J8_QSEECOM_COMPAT
+	bool "Samsung Galaxy J8 legacy ION compatibility"
+	depends on ION && ARM64 && COMPAT && ARCH_QCOM && DMA_CMA
+	help
+	  Support legacy ION handles used by Galaxy J8 graphics and QSEECOM
+	  userspace. Uses the board's system heap and dedicated QSEECOM heap.

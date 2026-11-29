@@ -1207,6 +1207,9 @@ static int kgsl_open_device(struct kgsl_device *device)
 
 	mutex_lock(&device->mutex);
 	if (device->open_count == 0) {
+		if (of_machine_is_compatible("samsung,j8y18lte"))
+			dev_info_once(device->dev, "KGSL clearing first-open memstore\n");
+
 		/*
 		 * active_cnt special case: we are starting up for the first
 		 * time, so use this sequence instead of the kgsl_pwrctrl_wake()
@@ -1254,6 +1257,9 @@ static int kgsl_open(struct inode *inodep, struct file *filep)
 		pr_err("No device found\n");
 		return -ENODEV;
 	}
+
+	if (of_machine_is_compatible("samsung,j8y18lte"))
+		dev_info_once(device->dev, "KGSL open before runtime resume\n");
 
 	result = pm_runtime_get_sync(&device->pdev->dev);
 	if (result < 0) {

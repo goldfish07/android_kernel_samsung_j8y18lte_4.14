@@ -1554,6 +1554,7 @@ static int kgsl_iommu_init(struct kgsl_mmu *mmu)
 	struct kgsl_device *device = KGSL_MMU_DEVICE(mmu);
 	struct kgsl_iommu *iommu = _IOMMU_PRIV(mmu);
 	struct kgsl_iommu_context *ctx = &iommu->ctx[KGSL_IOMMU_CONTEXT_USER];
+	bool trace_gpu = of_machine_is_compatible("samsung,j8y18lte");
 	int status;
 
 	mmu->features |= KGSL_MMU_PAGED;
@@ -1563,7 +1564,11 @@ static int kgsl_iommu_init(struct kgsl_mmu *mmu)
 		return -EINVAL;
 	}
 
+	if (trace_gpu)
+		dev_info(&device->pdev->dev, "KGSL allocating setstate buffer\n");
 	status = _setstate_alloc(device, iommu);
+	if (trace_gpu)
+		dev_info(&device->pdev->dev, "KGSL setstate allocation: %d\n", status);
 	if (status)
 		return status;
 
@@ -1606,6 +1611,8 @@ static int kgsl_iommu_init(struct kgsl_mmu *mmu)
 	if (!mmu->secured)
 		goto done;
 
+	if (trace_gpu)
+		dev_info(&device->pdev->dev, "KGSL attaching secure page table\n");
 	mmu->securepagetable = kgsl_mmu_getpagetable(mmu,
 				KGSL_MMU_SECURE_PT);
 	if (IS_ERR(mmu->securepagetable)) {
@@ -1614,6 +1621,8 @@ static int kgsl_iommu_init(struct kgsl_mmu *mmu)
 	} else if (mmu->securepagetable == NULL) {
 		status = -ENOMEM;
 	}
+	if (trace_gpu)
+		dev_info(&device->pdev->dev, "KGSL secure page table: %d\n", status);
 
 done:
 	if (status)
@@ -2686,6 +2695,7 @@ static int _kgsl_iommu_probe(struct kgsl_device *device,
 	struct kgsl_iommu *iommu = KGSL_IOMMU_PRIV(device);
 	struct device_node *child;
 	struct platform_device *pdev = of_find_device_by_node(node);
+	bool trace_gpu = of_machine_is_compatible("samsung,j8y18lte");
 
 	memset(iommu, 0, sizeof(*iommu));
 
@@ -2740,6 +2750,8 @@ static int _kgsl_iommu_probe(struct kgsl_device *device,
 
 	/* Fill out the rest of the devices in the node */
 	of_platform_populate(node, NULL, NULL, &pdev->dev);
+	if (trace_gpu)
+		dev_info(&device->pdev->dev, "KGSL IOMMU context devices populated\n");
 
 	for_each_child_of_node(node, child) {
 		int ret;
@@ -2748,6 +2760,9 @@ static int _kgsl_iommu_probe(struct kgsl_device *device,
 			continue;
 
 		ret = _kgsl_iommu_cb_probe(device, iommu, child);
+		if (trace_gpu)
+			dev_info(&device->pdev->dev, "KGSL context %pOFn probe: %d\n",
+				 child, ret);
 		if (ret)
 			return ret;
 	}

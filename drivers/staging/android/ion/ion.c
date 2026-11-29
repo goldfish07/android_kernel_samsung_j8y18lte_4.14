@@ -16,7 +16,9 @@
  *
  */
 
+#include <linux/compat.h>
 #include <linux/device.h>
+#include <linux/of.h>
 #include <linux/err.h>
 #include <linux/file.h>
 #include <linux/freezer.h>
@@ -1197,11 +1199,384 @@ out:
 	return ret;
 }
 
+#ifdef CONFIG_ION_J8_QSEECOM_COMPAT
+struct j8_ion_alloc32 {
+	u32 len;
+	u32 align;
+	u32 heap_id_mask;
+	u32 flags;
+	s32 handle;
+};
+
+struct j8_ion_alloc64 {
+	u64 len;
+	u64 align;
+	u32 heap_id_mask;
+	u32 flags;
+	s32 handle;
+};
+
+struct j8_ion_fd {
+	s32 handle;
+	s32 fd;
+};
+
+struct j8_ion_custom32 {
+	u32 cmd;
+	compat_uptr_t arg;
+};
+
+struct j8_ion_custom64 {
+	u32 cmd;
+	u64 arg;
+};
+
+struct j8_ion_flush32 {
+	s32 handle;
+	s32 fd;
+	compat_uptr_t vaddr;
+	u32 offset;
+	u32 length;
+};
+
+struct j8_ion_flush64 {
+	s32 handle;
+	s32 fd;
+	u64 vaddr;
+	u32 offset;
+	u32 length;
+};
+
+#define J8_ION_IOC_ALLOC32 _IOWR(ION_IOC_MAGIC, 0, struct j8_ion_alloc32)
+#define J8_ION_IOC_ALLOC64 _IOWR(ION_IOC_MAGIC, 0, struct j8_ion_alloc64)
+#define J8_ION_IOC_FREE  _IOWR(ION_IOC_MAGIC, 1, s32)
+#define J8_ION_IOC_MAP   _IOWR(ION_IOC_MAGIC, 2, struct j8_ion_fd)
+#define J8_ION_IOC_SHARE _IOWR(ION_IOC_MAGIC, 4, struct j8_ion_fd)
+#define J8_ION_IOC_IMPORT _IOWR(ION_IOC_MAGIC, 5, struct j8_ion_fd)
+#define J8_ION_IOC_CUSTOM32 _IOWR(ION_IOC_MAGIC, 6, struct j8_ion_custom32)
+#define J8_ION_IOC_CUSTOM64 _IOWR(ION_IOC_MAGIC, 6, struct j8_ion_custom64)
+#define J8_ION_CACHE_CLEAN 0
+#define J8_ION_CACHE_INV 1
+#define J8_ION_CACHE_CLEAN_INV 2
+#define J8_ION_CACHE_IOC(op, type) _IOWR('M', op, type)
+#define J8_ION_CACHED_NEEDS_SYNC BIT(1)
+#define J8_ION_SYSTEM_HEAP_MASK BIT(ION_SYSTEM_HEAP_ID)
+#define J8_QSEECOM_HEAP_MASK BIT(ION_QSECOM_HEAP_ID)
+
+struct j8_ion_client {
+	struct mutex lock; /* Protects the legacy handle table. */
+	struct idr handles;
+};
+
+static bool j8_ion_is_system_buffer(struct dma_buf *buffer)
+{
+	struct ion_buffer *ion_buffer;
+
+	if (buffer->ops != &dma_buf_ops)
+		return false;
+	ion_buffer = buffer->priv;
+	return ion_buffer->heap->id == ION_SYSTEM_HEAP_ID &&
+	       ion_buffer->heap->type == ION_HEAP_TYPE_SYSTEM;
+}
+
+/* Consume the reference on failure and transfer it to the table on success. */
+static int j8_ion_store(struct j8_ion_client *client, struct dma_buf *buffer,
+			s32 __user *result)
+{
+	int handle, ret = 0;
+
+	mutex_lock(&client->lock);
+	handle = idr_alloc(&client->handles, buffer, 1, 0, GFP_KERNEL);
+	if (handle < 0) {
+		ret = handle;
+	} else if (put_user(handle, result)) {
+		idr_remove(&client->handles, handle);
+		ret = -EFAULT;
+	}
+	mutex_unlock(&client->lock);
+	if (ret)
+		dma_buf_put(buffer);
+	return ret;
+}
+
+static long j8_ion_alloc(struct j8_ion_client *client, size_t len,
+			 size_t align, u32 heap_mask, u32 flags, s32 __user *handle)
+{
+	struct dma_buf *buffer;
+
+	if (!len || len > SIZE_MAX - (PAGE_SIZE - 1))
+		return -EINVAL;
+
+	switch (heap_mask) {
+	case J8_QSEECOM_HEAP_MASK:
+		if (align != PAGE_SIZE || flags)
+			return -EINVAL;
+		break;
+	case J8_ION_SYSTEM_HEAP_MASK:
+		if (align > PAGE_SIZE || (align && !is_power_of_2(align)) ||
+		    (flags & ~(ION_FLAG_CACHED | J8_ION_CACHED_NEEDS_SYNC)))
+			return -EINVAL;
+		flags &= ION_FLAG_CACHED;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	buffer = ion_alloc_dmabuf(len, heap_mask, flags);
+	if (IS_ERR(buffer))
+		return PTR_ERR(buffer);
+	return j8_ion_store(client, buffer, handle);
+}
+
+static struct dma_buf *j8_ion_lookup(struct j8_ion_client *client, s32 handle)
+{
+	struct dma_buf *buffer;
+
+	mutex_lock(&client->lock);
+	buffer = idr_find(&client->handles, handle);
+	if (buffer)
+		get_dma_buf(buffer);
+	mutex_unlock(&client->lock);
+	return buffer ? buffer : ERR_PTR(-EINVAL);
+}
+
+static long j8_ion_map(struct j8_ion_client *client, struct j8_ion_fd __user *arg)
+{
+	struct dma_buf *buffer;
+	s32 handle;
+	int fd;
+
+	if (get_user(handle, &arg->handle))
+		return -EFAULT;
+	buffer = j8_ion_lookup(client, handle);
+	if (IS_ERR(buffer))
+		return PTR_ERR(buffer);
+
+	fd = get_unused_fd_flags(O_CLOEXEC);
+	if (fd < 0) {
+		dma_buf_put(buffer);
+		return fd;
+	}
+	if (put_user(fd, &arg->fd)) {
+		put_unused_fd(fd);
+		dma_buf_put(buffer);
+		return -EFAULT;
+	}
+	fd_install(fd, buffer->file);
+	return 0;
+}
+
+static long j8_ion_import(struct j8_ion_client *client,
+			  struct j8_ion_fd __user *arg)
+{
+	struct dma_buf *buffer;
+	s32 fd;
+
+	if (get_user(fd, &arg->fd))
+		return -EFAULT;
+	buffer = dma_buf_get(fd);
+	if (IS_ERR(buffer))
+		return PTR_ERR(buffer);
+	if (!j8_ion_is_system_buffer(buffer)) {
+		dma_buf_put(buffer);
+		return -EINVAL;
+	}
+	return j8_ion_store(client, buffer, &arg->handle);
+}
+
+static long j8_ion_cache(struct j8_ion_client *client, unsigned int op,
+			 s32 handle, s32 fd, u32 offset, u32 length)
+{
+	struct dma_buf *buffer;
+	int ret = 0;
+
+	buffer = handle > 0 ? j8_ion_lookup(client, handle) : dma_buf_get(fd);
+	if (IS_ERR(buffer))
+		return PTR_ERR(buffer);
+
+	/* Synchronize the owned DMA buffer rather than the legacy user address. */
+	if (!j8_ion_is_system_buffer(buffer) || offset > buffer->size ||
+	    length > buffer->size - offset) {
+		ret = -EINVAL;
+		goto out;
+	}
+	if (!length)
+		goto out;
+
+	switch (op) {
+	case J8_ION_CACHE_CLEAN:
+		ret = dma_buf_end_cpu_access(buffer, DMA_TO_DEVICE);
+		break;
+	case J8_ION_CACHE_INV:
+		ret = dma_buf_begin_cpu_access(buffer, DMA_FROM_DEVICE);
+		break;
+	case J8_ION_CACHE_CLEAN_INV:
+		ret = dma_buf_end_cpu_access(buffer, DMA_BIDIRECTIONAL);
+		if (!ret)
+			ret = dma_buf_begin_cpu_access(buffer, DMA_BIDIRECTIONAL);
+		break;
+	}
+out:
+	dma_buf_put(buffer);
+	return ret;
+}
+
+static long j8_ion_custom32(struct j8_ion_client *client, void __user *arg)
+{
+	struct j8_ion_custom32 custom;
+	struct j8_ion_flush32 flush;
+	unsigned int op;
+
+	if (copy_from_user(&custom, arg, sizeof(custom)))
+		return -EFAULT;
+	op = _IOC_NR(custom.cmd);
+	if (op > J8_ION_CACHE_CLEAN_INV ||
+	    custom.cmd != J8_ION_CACHE_IOC(op, struct j8_ion_flush32))
+		return -ENOTTY;
+	if (copy_from_user(&flush, compat_ptr(custom.arg), sizeof(flush)))
+		return -EFAULT;
+	return j8_ion_cache(client, op, flush.handle, flush.fd,
+			    flush.offset, flush.length);
+}
+
+static long j8_ion_custom64(struct j8_ion_client *client, void __user *arg)
+{
+	struct j8_ion_custom64 custom;
+	struct j8_ion_flush64 flush;
+	unsigned int op;
+
+	if (copy_from_user(&custom, arg, sizeof(custom)))
+		return -EFAULT;
+	op = _IOC_NR(custom.cmd);
+	if (op > J8_ION_CACHE_CLEAN_INV ||
+	    custom.cmd != J8_ION_CACHE_IOC(op, struct j8_ion_flush64))
+		return -ENOTTY;
+	if (copy_from_user(&flush, u64_to_user_ptr(custom.arg), sizeof(flush)))
+		return -EFAULT;
+	return j8_ion_cache(client, op, flush.handle, flush.fd,
+			    flush.offset, flush.length);
+}
+
+static long j8_ion_free(struct j8_ion_client *client, s32 __user *arg)
+{
+	struct dma_buf *buffer;
+	s32 handle;
+
+	if (get_user(handle, arg))
+		return -EFAULT;
+	mutex_lock(&client->lock);
+	buffer = idr_remove(&client->handles, handle);
+	mutex_unlock(&client->lock);
+	if (!buffer)
+		return -EINVAL;
+	dma_buf_put(buffer);
+	return 0;
+}
+
+static int j8_ion_open(struct inode *inode, struct file *filp)
+{
+	struct j8_ion_client *client;
+
+	filp->private_data = NULL;
+	if (!of_machine_is_compatible("samsung,j8y18lte"))
+		return 0;
+
+	client = kzalloc(sizeof(*client), GFP_KERNEL);
+	if (!client)
+		return -ENOMEM;
+	mutex_init(&client->lock);
+	idr_init(&client->handles);
+	filp->private_data = client;
+	return 0;
+}
+
+static int j8_ion_release(struct inode *inode, struct file *filp)
+{
+	struct j8_ion_client *client = filp->private_data;
+	struct dma_buf *buffer;
+	int id;
+
+	if (client) {
+		idr_for_each_entry(&client->handles, buffer, id)
+			dma_buf_put(buffer);
+		idr_destroy(&client->handles);
+		kfree(client);
+	}
+	return 0;
+}
+
+static long j8_ion_legacy_ioctl(struct file *filp, unsigned int cmd,
+				void __user *ptr, bool compat)
+{
+	struct j8_ion_client *client = filp->private_data;
+
+	if (client) {
+		switch (cmd) {
+		case J8_ION_IOC_ALLOC32: {
+			struct j8_ion_alloc32 __user *arg = ptr;
+			struct j8_ion_alloc32 request;
+
+			if (!compat)
+				return -ENOTTY;
+			if (copy_from_user(&request, arg, sizeof(request)))
+				return -EFAULT;
+			return j8_ion_alloc(client, request.len, request.align,
+					    request.heap_id_mask, request.flags,
+					    &arg->handle);
+		}
+		case J8_ION_IOC_ALLOC64: {
+			struct j8_ion_alloc64 __user *arg = ptr;
+			struct j8_ion_alloc64 request;
+
+			if (compat)
+				return -ENOTTY;
+			if (copy_from_user(&request, arg, sizeof(request)))
+				return -EFAULT;
+			return j8_ion_alloc(client, request.len, request.align,
+					    request.heap_id_mask, request.flags,
+					    &arg->handle);
+		}
+		case J8_ION_IOC_SHARE:
+		case J8_ION_IOC_MAP:
+			return j8_ion_map(client, ptr);
+		case J8_ION_IOC_FREE:
+			return j8_ion_free(client, ptr);
+		case J8_ION_IOC_IMPORT:
+			return j8_ion_import(client, ptr);
+		case J8_ION_IOC_CUSTOM32:
+			return compat ? j8_ion_custom32(client, ptr) : -ENOTTY;
+		case J8_ION_IOC_CUSTOM64:
+			return compat ? -ENOTTY : j8_ion_custom64(client, ptr);
+		}
+	}
+	return ion_ioctl(filp, cmd, (unsigned long)ptr);
+}
+
+static long j8_ion_unlocked_ioctl(struct file *filp, unsigned int cmd,
+				  unsigned long arg)
+{
+	return j8_ion_legacy_ioctl(filp, cmd, (void __user *)arg, false);
+}
+
+static long j8_ion_compat_ioctl(struct file *filp, unsigned int cmd,
+				unsigned long arg)
+{
+	return j8_ion_legacy_ioctl(filp, cmd, compat_ptr(arg), true);
+}
+#endif
+
 static const struct file_operations ion_fops = {
 	.owner          = THIS_MODULE,
+#ifdef CONFIG_ION_J8_QSEECOM_COMPAT
+	.unlocked_ioctl = j8_ion_unlocked_ioctl,
+	.open		= j8_ion_open,
+	.release	= j8_ion_release,
+	.compat_ioctl	= j8_ion_compat_ioctl,
+#else
 	.unlocked_ioctl = ion_ioctl,
 #ifdef CONFIG_COMPAT
 	.compat_ioctl	= ion_ioctl,
+#endif
 #endif
 };
 

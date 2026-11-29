@@ -20,6 +20,7 @@
 #include <linux/ktime.h>
 #include <linux/delay.h>
 #include <linux/msm_adreno_devfreq.h>
+#include <linux/clk/msm8953-gfx.h>
 #include <linux/of_device.h>
 #include <linux/thermal.h>
 
@@ -2648,6 +2649,8 @@ EXPORT_SYMBOL(kgsl_pre_hwaccess);
 static int kgsl_pwrctrl_enable(struct kgsl_device *device)
 {
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
+	bool first_powerup = device->state == KGSL_STATE_INIT &&
+			     device->open_count == 0;
 	int level, status;
 
 	if (pwr->wakeup_maxpwrlevel) {
@@ -2659,6 +2662,8 @@ static int kgsl_pwrctrl_enable(struct kgsl_device *device)
 		level = pwr->default_pwrlevel;
 	}
 
+	if (first_powerup)
+		kgsl_trace_adreno_stage(device, "select initial GPU power level");
 	kgsl_pwrctrl_pwrlevel_change(device, level);
 
 	if (gmu_core_gpmu_isenabled(device)) {
@@ -2670,11 +2675,21 @@ static int kgsl_pwrctrl_enable(struct kgsl_device *device)
 	}
 
 	/* Order pwrrail/clk sequence based upon platform */
+	if (first_powerup)
+		kgsl_trace_adreno_stage(device, "enable GPU power rails");
 	status = kgsl_pwrctrl_pwrrail(device, KGSL_PWRFLAGS_ON);
 	if (status)
 		return status;
+	if (first_powerup)
+		kgsl_trace_adreno_stage(device, "enable GPU clocks");
 	kgsl_pwrctrl_clk(device, KGSL_PWRFLAGS_ON, KGSL_STATE_ACTIVE);
+	if (first_powerup)
+		kgsl_trace_adreno_stage(device, "vote GPU AXI bandwidth");
 	kgsl_pwrctrl_axi(device, KGSL_PWRFLAGS_ON);
+	if (first_powerup) {
+		msm8953_gfx_trace_power();
+		kgsl_trace_adreno_stage(device, "program GPU hardware clock gating");
+	}
 	return device->ftbl->regulator_enable(device);
 }
 

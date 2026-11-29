@@ -13,6 +13,9 @@
 #ifndef __KGSL_PWRCTRL_H
 #define __KGSL_PWRCTRL_H
 
+struct kgsl_device;
+void kgsl_trace_adreno_stage(struct kgsl_device *device, const char *stage);
+
 #include <linux/pm_qos.h>
 #include <soc/qcom/cx_ipeak.h>
 

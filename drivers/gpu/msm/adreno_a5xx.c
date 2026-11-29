@@ -457,12 +457,64 @@ static void a5xx_restore_isense_regs(struct adreno_device *adreno_dev)
  * Some HW blocks may need their regulators explicitly enabled
  * on a restart.  Clocks must be on during this call.
  */
+static bool j8_adreno_test_without_hwcg __ro_after_init;
+static bool j8_adreno_mmio_trace __ro_after_init;
+
+static int __init setup_j8_adreno_test_without_hwcg(char *unused)
+{
+	j8_adreno_test_without_hwcg = of_machine_is_compatible("samsung,j8y18lte");
+	return 1;
+}
+__setup("j8_adreno_test_without_hwcg", setup_j8_adreno_test_without_hwcg);
+
+static int __init setup_j8_adreno_mmio_trace(char *unused)
+{
+	j8_adreno_mmio_trace = of_machine_is_compatible("samsung,j8y18lte");
+	return 1;
+}
+__setup("j8_adreno_mmio_trace", setup_j8_adreno_mmio_trace);
+
+static void a506_trace_first_mmio(struct kgsl_device *device)
+{
+	u32 status, clock_ctl;
+
+	if (!kgsl_is_register_offset(device, A5XX_RBBM_STATUS) ||
+	    !kgsl_is_register_offset(device, A5XX_RBBM_CLOCK_CNTL))
+		return;
+
+	kgsl_pre_hwaccess(device);
+	dev_info(device->dev, "J8 A506 register base %pa, length %#x\n",
+		 &device->reg_phys, device->reg_len);
+	kgsl_trace_adreno_stage(device, "read A506 status without RTB tracing");
+	status = readl_relaxed_no_log(device->reg_virt + 4 * A5XX_RBBM_STATUS);
+	dev_info(device->dev, "J8 A506 RBBM status: %#x\n", status);
+	kgsl_trace_adreno_stage(device, "read A506 clock control without RTB tracing");
+	clock_ctl = readl_relaxed_no_log(device->reg_virt + 4 * A5XX_RBBM_CLOCK_CNTL);
+	dev_info(device->dev, "J8 A506 RBBM clock control: %#x\n", clock_ctl);
+	kgsl_trace_adreno_stage(device, "write normal A506 clock control");
+}
+
 static int a5xx_regulator_enable(struct adreno_device *adreno_dev)
 {
 	unsigned int ret;
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 
+	if (j8_adreno_mmio_trace && adreno_is_a506(adreno_dev) &&
+	    device->state == KGSL_STATE_INIT && !device->open_count)
+		a506_trace_first_mmio(device);
+
 	if (!(adreno_is_a530(adreno_dev) || adreno_is_a540(adreno_dev))) {
+		if (j8_adreno_test_without_hwcg && adreno_is_a506(adreno_dev)) {
+			if (device->state == KGSL_STATE_INIT && !device->open_count) {
+				kgsl_trace_adreno_stage(device, "read A506 clock-control register");
+				kgsl_regread(device, A5XX_RBBM_CLOCK_CNTL, &ret);
+				dev_info(device->dev, "J8 A506 clock control read: %#x\n", ret);
+				kgsl_trace_adreno_stage(device, "continue without optional A506 clock gating");
+			}
+			clear_bit(ADRENO_HWCG_CTRL, &adreno_dev->pwrctrl_flag);
+			return 0;
+		}
+
 		/* Halt the sp_input_clk at HM level */
 		kgsl_regwrite(device, A5XX_RBBM_CLOCK_CNTL, 0x00000055);
 		a5xx_hwcg_set(adreno_dev, true);
@@ -2462,9 +2514,13 @@ static int _load_firmware(struct kgsl_device *device, const char *fwfile,
 			struct adreno_firmware *firmware)
 {
 	const struct firmware *fw = NULL;
+	bool trace = of_machine_is_compatible("samsung,j8y18lte");
 	int ret;
 
 	ret = request_firmware(&fw, fwfile, device->dev);
+	if (trace)
+		dev_info(device->dev, "J8 Adreno firmware request %s: %d\n",
+			 fwfile, ret);
 
 	if (ret) {
 		KGSL_DRV_ERR(device, "request_firmware(%s) failed: %d\n",
@@ -2472,8 +2528,18 @@ static int _load_firmware(struct kgsl_device *device, const char *fwfile,
 		return ret;
 	}
 
+	if (fw->size < 2 * sizeof(u32) || fw->size % sizeof(u32)) {
+		KGSL_DRV_ERR(device, "Invalid firmware size for %s: %zu\n",
+			     fwfile, fw->size);
+		ret = -EINVAL;
+		goto done;
+	}
+
 	ret = kgsl_allocate_global(device, &firmware->memdesc, fw->size - 4,
 				KGSL_MEMFLAGS_GPUREADONLY, 0, "ucode");
+	if (trace)
+		dev_info(device->dev, "J8 Adreno firmware mapping %s: %d\n",
+			 fwfile, ret);
 
 	if (ret)
 		goto done;

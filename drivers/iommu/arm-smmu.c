@@ -45,6 +45,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_device.h>
+#include <linux/pstore_ram.h>
 #include <linux/of_iommu.h>
 #include <linux/pci.h>
 #include <linux/platform_device.h>
@@ -182,6 +183,7 @@ struct arm_smmu_cb {
 	u32				mair[2];
 	struct arm_smmu_cfg		*cfg;
 	u32				actlr;
+	bool				has_actlr;
 };
 
 struct arm_smmu_master_cfg {
@@ -298,6 +300,7 @@ struct arm_smmu_device {
 	unsigned int			num_impl_def_attach_registers;
 
 	struct arm_smmu_power_resources *pwr;
+	struct notifier_block		gpu_power_notifier;
 
 	spinlock_t			atos_lock;
 
@@ -491,6 +494,68 @@ static bool is_iommu_pt_coherent(struct arm_smmu_domain *smmu_domain)
 static bool arm_smmu_is_static_cb(struct arm_smmu_device *smmu)
 {
 	return smmu->options & ARM_SMMU_OPT_STATIC_CB;
+}
+
+static bool arm_smmu_has_firmware_gpu_cfg(struct arm_smmu_device *smmu)
+{
+	return arm_smmu_is_static_cb(smmu) &&
+	       (smmu->options & ARM_SMMU_OPT_SKIP_INIT) &&
+	       smmu->sec_id == TZ_DEVICE_GPU &&
+	       of_machine_is_compatible("samsung,j8y18lte");
+}
+
+static bool arm_smmu_has_firmware_global_cfg(struct arm_smmu_device *smmu)
+{
+	return arm_smmu_is_static_cb(smmu) &&
+	       (smmu->options & ARM_SMMU_OPT_SKIP_INIT) &&
+	       smmu->sec_id == TZ_DEVICE_APPS &&
+	       of_machine_is_compatible("qcom,sdm450");
+}
+
+static bool arm_smmu_preserve_firmware_context(struct arm_smmu_device *smmu)
+{
+	return arm_smmu_has_firmware_gpu_cfg(smmu) ||
+	       arm_smmu_has_firmware_global_cfg(smmu);
+}
+
+static void arm_smmu_trace_apps_stage(struct arm_smmu_device *smmu,
+				      const char *stage)
+{
+	if (smmu->sec_id == TZ_DEVICE_APPS)
+		j8_store_frame_stage(stage);
+}
+
+static bool j8_smmu_attach_trace __ro_after_init;
+
+static int __init setup_j8_smmu_attach_trace(char *unused)
+{
+	j8_smmu_attach_trace = true;
+	return 1;
+}
+__setup("j8_smmu_attach_trace", setup_j8_smmu_attach_trace);
+
+static bool j8_hold_gpu_cx __ro_after_init;
+
+static int __init setup_j8_hold_gpu_cx(char *unused)
+{
+	j8_hold_gpu_cx = true;
+	return 1;
+}
+__setup("j8_hold_gpu_cx", setup_j8_hold_gpu_cx);
+
+static void arm_smmu_release_gpu_cx(void *supply)
+{
+	regulator_disable(supply);
+}
+
+static void arm_smmu_trace_gpu_attach(struct arm_smmu_device *smmu,
+				      const char *stage)
+{
+	if (!j8_smmu_attach_trace || !arm_smmu_has_firmware_gpu_cfg(smmu))
+		return;
+
+	dev_info(smmu->dev, "J8 GPU SMMU attach next: %s\n", stage);
+	msleep(2500);
 }
 
 static bool arm_smmu_has_secure_vmid(struct arm_smmu_domain *smmu_domain)
@@ -706,7 +771,18 @@ static void arm_smmu_arch_write_sync(struct arm_smmu_device *smmu)
 	if (!smmu)
 		return;
 
-	/* Read to complete prior write transcations */
+	/*
+	 * The SDM450 GPU's firmware-managed SMMU can fault on a global
+	 * register read during clock teardown. Complete outstanding MMIO
+	 * with a barrier instead of making another device access.
+	 */
+	if (arm_smmu_is_static_cb(smmu) && smmu->sec_id == TZ_DEVICE_GPU &&
+	    of_machine_is_compatible("qcom,sdm450")) {
+		dsb(sy);
+		return;
+	}
+
+	/* Read to complete prior write transactions. */
 	id = readl_relaxed(ARM_SMMU_GR0(smmu) + ARM_SMMU_GR0_ID0);
 
 	/* Wait for read to complete before off */
@@ -962,15 +1038,15 @@ static void arm_smmu_power_off_atomic(struct arm_smmu_power_resources *pwr)
 	unsigned long flags;
 	struct arm_smmu_device *smmu = pwr->dev->driver_data;
 
-	arm_smmu_arch_write_sync(smmu);
-
 	spin_lock_irqsave(&pwr->clock_refs_lock, flags);
 	if (pwr->clock_refs_count == 0) {
 		WARN(1, "%s: bad clock_ref_count\n", dev_name(pwr->dev));
 		spin_unlock_irqrestore(&pwr->clock_refs_lock, flags);
 		return;
+	}
 
-	} else if (pwr->clock_refs_count > 1) {
+	arm_smmu_arch_write_sync(smmu);
+	if (pwr->clock_refs_count > 1) {
 		pwr->clock_refs_count--;
 		spin_unlock_irqrestore(&pwr->clock_refs_lock, flags);
 		return;
@@ -1114,6 +1190,8 @@ static int __arm_smmu_tlb_sync(struct arm_smmu_device *smmu,
 		}
 		udelay(delay);
 	}
+	if (arm_smmu_is_static_cb(smmu))
+		dev_info(smmu->dev, "J8 SMMU reset: TLB sync timed out, reading secure diagnostics\n");
 	sync_inv_ack = scm_io_read((unsigned long)(smmu->phys_addr +
 				     ARM_SMMU_STATS_SYNC_INV_TBU_ACK));
 	tbu_pwr_status = scm_io_read((unsigned long)(smmu->phys_addr +
@@ -1749,6 +1827,10 @@ static void arm_smmu_write_context_bank(struct arm_smmu_device *smmu, int idx,
 	gr1_base = ARM_SMMU_GR1(smmu);
 	stage1 = cfg->cbar != CBAR_TYPE_S2_TRANS;
 
+	/* Static SDM450 context banks inherit their GR1 attributes. */
+	if (arm_smmu_preserve_firmware_context(smmu))
+		goto write_context_regs;
+
 	/* CBA2R */
 	if (smmu->version > ARM_SMMU_V1) {
 		if (cfg->fmt == ARM_SMMU_CTX_FMT_AARCH64)
@@ -1759,6 +1841,7 @@ static void arm_smmu_write_context_bank(struct arm_smmu_device *smmu, int idx,
 		if (smmu->features & ARM_SMMU_FEAT_VMID16)
 			reg |= cfg->vmid << CBA2R_VMID_SHIFT;
 
+		arm_smmu_trace_apps_stage(smmu, "APPS SMMU write CBA2R");
 		writel_relaxed(reg, gr1_base + ARM_SMMU_GR1_CBA2R(idx));
 	}
 
@@ -1778,8 +1861,11 @@ static void arm_smmu_write_context_bank(struct arm_smmu_device *smmu, int idx,
 		/* 8-bit VMIDs live in CBAR */
 		reg |= cfg->vmid << CBAR_VMID_SHIFT;
 	}
+	arm_smmu_trace_apps_stage(smmu, "APPS SMMU write CBAR");
 	writel_relaxed(reg, gr1_base + ARM_SMMU_GR1_CBAR(idx));
 
+write_context_regs:
+	arm_smmu_trace_apps_stage(smmu, "APPS SMMU write translation control");
 	/*
 	 * TTBCR
 	 * We must write this before the TTBRs, since it determines the
@@ -1807,7 +1893,8 @@ static void arm_smmu_write_context_bank(struct arm_smmu_device *smmu, int idx,
 	}
 
 	/* ACTLR (implementation defined) */
-	writel_relaxed(cb->actlr, cb_base + ARM_SMMU_CB_ACTLR);
+	if (cb->has_actlr)
+		writel_relaxed(cb->actlr, cb_base + ARM_SMMU_CB_ACTLR);
 
 	/* SCTLR */
 	reg = SCTLR_CFCFG | SCTLR_CFIE | SCTLR_CFRE | SCTLR_AFE | SCTLR_TRE;
@@ -1962,6 +2049,20 @@ static int arm_smmu_init_domain_context(struct iommu_domain *domain,
 			       ARM_SMMU_FEAT_FMT_AARCH64_4K)))
 		cfg->fmt = ARM_SMMU_CTX_FMT_AARCH64;
 
+	/* Firmware keeps the J8's nonsecure display context in short format. */
+	if (arm_smmu_has_firmware_global_cfg(smmu) &&
+	    of_device_is_compatible(dev->of_node, "qcom,smmu_mdp_unsec")) {
+		if (!IS_ENABLED(CONFIG_IOMMU_IO_PGTABLE_ARMV7S) ||
+		    !(smmu->features & ARM_SMMU_FEAT_FMT_AARCH32_S) ||
+		    smmu_domain->stage != ARM_SMMU_DOMAIN_S1) {
+			dev_err(dev, "J8 display requires ARMv7 short descriptors\n");
+			ret = -EOPNOTSUPP;
+			goto out_unlock;
+		}
+		cfg->fmt = ARM_SMMU_CTX_FMT_AARCH32_S;
+		dev_info(dev, "J8 display: ARMv7 short-descriptor mappings\n");
+	}
+
 	if (cfg->fmt == ARM_SMMU_CTX_FMT_NONE) {
 		ret = -EINVAL;
 		goto out_unlock;
@@ -2029,9 +2130,6 @@ static int arm_smmu_init_domain_context(struct iommu_domain *domain,
 		(smmu->model == QCOM_SMMUV500))
 		quirks |= IO_PGTABLE_QUIRK_QSMMUV500_NON_SHAREABLE;
 
-	if (arm_smmu_is_slave_side_secure(smmu_domain))
-		tlb_ops = &msm_smmu_gather_ops;
-
 	ret = arm_smmu_alloc_cb(domain, smmu, dev);
 	if (ret < 0)
 		goto out_unlock;
@@ -2046,7 +2144,7 @@ static int arm_smmu_init_domain_context(struct iommu_domain *domain,
 				.sec_id = smmu->sec_id,
 				.cbndx = cfg->cbndx,
 			},
-			.tlb		= tlb_ops,
+			.tlb		= &msm_smmu_gather_ops,
 			.iommu_dev      = smmu->dev,
 		};
 		fmt = ARM_MSM_SECURE;
@@ -2063,6 +2161,7 @@ static int arm_smmu_init_domain_context(struct iommu_domain *domain,
 
 	smmu_domain->smmu = smmu;
 	smmu_domain->dev = dev;
+	arm_smmu_trace_gpu_attach(smmu, "allocate page table");
 	pgtbl_ops = alloc_io_pgtable_ops(fmt, &smmu_domain->pgtbl_cfg,
 					smmu_domain);
 	if (!pgtbl_ops) {
@@ -2084,20 +2183,24 @@ static int arm_smmu_init_domain_context(struct iommu_domain *domain,
 	domain->geometry.force_aperture = true;
 
 	/* Assign an asid */
+	arm_smmu_trace_gpu_attach(smmu, "assign address space ID");
 	ret = arm_smmu_init_asid(domain, smmu);
 	if (ret)
 		goto out_clear_smmu;
 
-	if (!dynamic) {
+	if (!dynamic && !(arm_smmu_preserve_firmware_context(smmu) &&
+			  arm_smmu_is_slave_side_secure(smmu_domain))) {
 		/* Initialise the context bank with our page table cfg */
 		arm_smmu_init_context_bank(smmu_domain,
 						&smmu_domain->pgtbl_cfg);
 		arm_smmu_arch_init_context_bank(smmu_domain, dev);
+		arm_smmu_trace_gpu_attach(smmu, "program hardware context bank");
 		arm_smmu_write_context_bank(smmu, cfg->cbndx,
 						smmu_domain->attributes );
 		/* for slave side secure, we may have to force the pagetable
 		 * format to V8L.
 		 */
+		arm_smmu_trace_gpu_attach(smmu, "set translation format");
 		ret = arm_smmu_set_pt_format(smmu_domain,
 					     &smmu_domain->pgtbl_cfg);
 		if (ret)
@@ -2125,6 +2228,7 @@ static int arm_smmu_init_domain_context(struct iommu_domain *domain,
 			goto out_clear_smmu;
 		}
 	} else {
+		/* Firmware owns the protected context registers and faults. */
 		cfg->irptndx = INVALID_IRPTNDX;
 	}
 	mutex_unlock(&smmu_domain->init_mutex);
@@ -2191,7 +2295,9 @@ static void arm_smmu_destroy_domain_context(struct iommu_domain *domain)
 	 */
 	smmu->cbs[cfg->cbndx].cfg = NULL;
 	cb_base = ARM_SMMU_CB(smmu, cfg->cbndx);
-	writel_relaxed(0, cb_base + ARM_SMMU_CB_SCTLR);
+	if (!(arm_smmu_preserve_firmware_context(smmu) &&
+	      arm_smmu_is_slave_side_secure(smmu_domain)))
+		writel_relaxed(0, cb_base + ARM_SMMU_CB_SCTLR);
 
 	if (cfg->irptndx != INVALID_IRPTNDX) {
 		irq = smmu->irqs[smmu->num_global_irqs + cfg->irptndx];
@@ -2203,7 +2309,8 @@ static void arm_smmu_destroy_domain_context(struct iommu_domain *domain)
 	arm_smmu_secure_pool_destroy(smmu_domain);
 	arm_smmu_unassign_table(smmu_domain);
 	arm_smmu_secure_domain_unlock(smmu_domain);
-	__arm_smmu_free_bitmap(smmu->context_map, cfg->cbndx);
+	if (!arm_smmu_preserve_firmware_context(smmu))
+		__arm_smmu_free_bitmap(smmu->context_map, cfg->cbndx);
 
 	arm_smmu_power_off(smmu->pwr);
 	arm_smmu_domain_reinit(smmu_domain);
@@ -2284,6 +2391,7 @@ static void arm_smmu_write_s2cr(struct arm_smmu_device *smmu, int idx)
 
 static void arm_smmu_write_sme(struct arm_smmu_device *smmu, int idx)
 {
+	arm_smmu_trace_apps_stage(smmu, "APPS SMMU write stream mapping");
 	arm_smmu_write_s2cr(smmu, idx);
 	if (smmu->smrs)
 		arm_smmu_write_smr(smmu, idx);
@@ -2488,6 +2596,7 @@ static void arm_smmu_domain_remove_master(struct arm_smmu_domain *smmu_domain,
 {
 	struct arm_smmu_device *smmu = smmu_domain->smmu;
 	struct arm_smmu_s2cr *s2cr = smmu->s2crs;
+	bool preserve_streams = arm_smmu_preserve_firmware_context(smmu);
 	int i, idx;
 	const struct iommu_gather_ops *tlb;
 
@@ -2501,7 +2610,7 @@ static void arm_smmu_domain_remove_master(struct arm_smmu_domain *smmu_domain,
 		}
 		s2cr[idx].attach_count -= 1;
 
-		if (s2cr[idx].attach_count > 0)
+		if (s2cr[idx].attach_count > 0 || preserve_streams)
 			continue;
 
 		writel_relaxed(0, ARM_SMMU_GR0(smmu) + ARM_SMMU_GR0_SMR(idx));
@@ -2520,6 +2629,7 @@ static int arm_smmu_domain_add_master(struct arm_smmu_domain *smmu_domain,
 	struct arm_smmu_s2cr *s2cr = smmu->s2crs;
 	u8 cbndx = smmu_domain->cfg.cbndx;
 	enum arm_smmu_s2cr_type type;
+	bool preserve_streams = arm_smmu_preserve_firmware_context(smmu);
 	int i, idx;
 
 	if (smmu_domain->stage == ARM_SMMU_DOMAIN_BYPASS)
@@ -2528,8 +2638,23 @@ static int arm_smmu_domain_add_master(struct arm_smmu_domain *smmu_domain,
 		type = S2CR_TYPE_TRANS;
 
 	mutex_lock(&smmu->stream_map_mutex);
+	if (preserve_streams) {
+		/* Firmware has already installed translating stream mappings. */
+		for_each_cfg_sme(fwspec, i, idx) {
+			if (!s2cr[idx].cb_handoff ||
+			    s2cr[idx].type != S2CR_TYPE_TRANS ||
+			    type != S2CR_TYPE_TRANS ||
+			    s2cr[idx].cbndx != cbndx) {
+				dev_err(smmu->dev,
+					"firmware stream %d has type %u and context %u, expected translation and context %u\n",
+					idx, s2cr[idx].type, s2cr[idx].cbndx, cbndx);
+				mutex_unlock(&smmu->stream_map_mutex);
+				return -EINVAL;
+			}
+		}
+	}
 	for_each_cfg_sme(fwspec, i, idx) {
-		if (s2cr[idx].attach_count++ > 0)
+		if (s2cr[idx].attach_count++ > 0 || preserve_streams)
 			continue;
 
 		s2cr[idx].type = type;
@@ -2747,11 +2872,14 @@ static int arm_smmu_attach_dev(struct iommu_domain *domain, struct device *dev)
 	smmu = fwspec_smmu(fwspec);
 
 	/* Enable Clocks and Power */
+	arm_smmu_trace_gpu_attach(smmu, "acquire IOMMU power");
+	arm_smmu_trace_apps_stage(smmu, "APPS SMMU acquire power");
 	ret = arm_smmu_power_on(smmu->pwr);
 	if (ret)
 		return ret;
 
 	/* Ensure that the domain is finalised */
+	arm_smmu_trace_apps_stage(smmu, "APPS SMMU initialize domain");
 	ret = arm_smmu_init_domain_context(domain, smmu, dev);
 	if (ret < 0)
 		goto out_power_off;
@@ -2775,6 +2903,8 @@ static int arm_smmu_attach_dev(struct iommu_domain *domain, struct device *dev)
 	}
 
 	/* Looks ok, so add the device to the domain */
+	arm_smmu_trace_gpu_attach(smmu, "associate GPU stream with domain");
+	arm_smmu_trace_apps_stage(smmu, "APPS SMMU activate stream mapping");
 	ret = arm_smmu_domain_add_master(smmu_domain, fwspec);
 
 out_power_off:
@@ -2892,10 +3022,14 @@ static size_t arm_smmu_map_sg(struct iommu_domain *domain, unsigned long iova,
 	LIST_HEAD(nonsecure_pool);
 
 	if (!ops)
-		return -ENODEV;
+		return 0;
 
 	if (arm_smmu_is_slave_side_secure(smmu_domain))
 		return msm_secure_smmu_map_sg(domain, iova, sg, nents, prot);
+
+	/* Short-descriptor page tables don't implement batched mapping. */
+	if (!ops->map_sg)
+		return default_iommu_map_sg(domain, iova, sg, nents, prot);
 
 	arm_smmu_prealloc_memory_sg(smmu_domain, sg, nents, &nonsecure_pool);
 	arm_smmu_secure_domain_lock(smmu_domain);
@@ -3136,6 +3270,7 @@ static int arm_smmu_add_device(struct device *dev)
 	struct arm_smmu_device *smmu;
 	struct arm_smmu_master_cfg *cfg;
 	struct iommu_fwspec *fwspec = dev->iommu_fwspec;
+	bool trace_gpu;
 	int i, ret;
 
 	if (using_legacy_binding) {
@@ -3157,6 +3292,8 @@ static int arm_smmu_add_device(struct device *dev)
 		return -ENODEV;
 	}
 
+	trace_gpu = smmu->sec_id == TZ_DEVICE_GPU &&
+		    of_machine_is_compatible("samsung,j8y18lte");
 	ret = arm_smmu_power_on(smmu->pwr);
 	if (ret)
 		goto out_free;
@@ -3193,7 +3330,11 @@ static int arm_smmu_add_device(struct device *dev)
 	if (ret)
 		goto out_cfg_free;
 
+	if (trace_gpu)
+		dev_info(dev, "GPU SMMU group ready, releasing probe power vote\n");
 	arm_smmu_power_off(smmu->pwr);
+	if (trace_gpu)
+		dev_info(dev, "GPU SMMU probe power vote released\n");
 	return 0;
 
 out_cfg_free:
@@ -3696,7 +3837,7 @@ static bool arm_smmu_is_iova_coherent(struct iommu_domain *domain,
 	struct arm_smmu_domain *smmu_domain = to_smmu_domain(domain);
 	struct io_pgtable_ops *ops = smmu_domain->pgtbl_ops;
 
-	if (!ops)
+	if (!ops || !ops->is_iova_coherent)
 		return false;
 
 	spin_lock_irqsave(&smmu_domain->cb_lock, flags);
@@ -3925,6 +4066,48 @@ static void qsmmuv2_resume(struct arm_smmu_device *smmu)
 	}
 }
 
+static int arm_smmu_gpu_power_event(struct notifier_block *notifier,
+				   unsigned long event, void *unused)
+{
+	struct arm_smmu_device *smmu =
+		container_of(notifier, struct arm_smmu_device, gpu_power_notifier);
+	struct arm_smmu_power_resources *pwr = smmu->pwr;
+	int ret;
+
+	if (event != REGULATOR_EVENT_ENABLE &&
+	    event != REGULATOR_EVENT_PRE_DISABLE &&
+	    event != REGULATOR_EVENT_ABORT_DISABLE)
+		return NOTIFY_DONE;
+
+	/* The regulator lock is held. Take only the SMMU clock references. */
+	ret = arm_smmu_prepare_clocks(pwr);
+	if (ret)
+		return NOTIFY_OK;
+
+	ret = arm_smmu_power_on_atomic(pwr);
+	if (ret)
+		goto out_unprepare;
+
+	if (event == REGULATOR_EVENT_PRE_DISABLE) {
+		ret = qsmmuv2_halt(smmu);
+	} else {
+		if (event == REGULATOR_EVENT_ENABLE)
+			ret = arm_smmu_restore_sec_cfg(smmu, 0);
+		if (!ret)
+			qsmmuv2_resume(smmu);
+	}
+	dev_info_once(smmu->dev, "J8 GPU SMMU received a CX power event\n");
+	if (event == REGULATOR_EVENT_ENABLE && !ret)
+		dev_info(smmu->dev, "J8 GPU SMMU restored firmware configuration on CX enable\n");
+	if (ret)
+		dev_warn(smmu->dev, "J8 GPU SMMU CX event %#lx failed: %d\n", event, ret);
+
+	arm_smmu_power_off_atomic(pwr);
+out_unprepare:
+	arm_smmu_unprepare_clocks(pwr);
+	return NOTIFY_OK;
+}
+
 static void qsmmuv2_device_reset(struct arm_smmu_device *smmu)
 {
 	int i;
@@ -3941,6 +4124,7 @@ static void qsmmuv2_device_reset(struct arm_smmu_device *smmu)
 		ACTLR_QCOM_OSH << ACTLR_QCOM_OSH_SHIFT |
 		ACTLR_QCOM_NSH << ACTLR_QCOM_NSH_SHIFT;
 		cb->actlr = val;
+		cb->has_actlr = true;
 	}
 
 	/* Program implementation defined registers */
@@ -4043,15 +4227,46 @@ static void arm_smmu_context_bank_reset(struct arm_smmu_device *smmu)
 	}
 }
 
-static void arm_smmu_device_reset(struct arm_smmu_device *smmu)
+static int arm_smmu_device_reset(struct arm_smmu_device *smmu)
 {
 	void __iomem *gr0_base = ARM_SMMU_GR0(smmu);
+	bool trace_reset = arm_smmu_is_static_cb(smmu);
 	int i;
 	u32 reg;
 
-	/* clear global FSR */
+	/*
+	 * SDM450's static APPS SMMU is configured through firmware. The
+	 * global reset writes fault on the J8. Use the firmware mappings
+	 * only while translation and unmatched-stream faulting are active.
+	 */
+	if (arm_smmu_has_firmware_global_cfg(smmu)) {
+		const u32 required = sCR0_USFCFG | sCR0_GFRE | sCR0_GFIE;
+
+		reg = readl_relaxed(ARM_SMMU_GR0_NS(smmu) + ARM_SMMU_GR0_sCR0);
+		if ((reg & (required | sCR0_CLIENTPD)) != required ||
+		    !!(reg & sCR0_EXIDENABLE) !=
+		    !!(smmu->features & ARM_SMMU_FEAT_EXIDS) ||
+		    bitmap_empty(smmu->context_map, smmu->num_context_banks)) {
+			dev_err(smmu->dev, "Invalid firmware SMMU configuration: CR0=%#x\n",
+				reg);
+			return -EIO;
+		}
+		dev_info(smmu->dev, "Keeping firmware SMMU configuration: CR0=%#x, mapped banks=%u\n",
+			 reg,
+			 bitmap_weight(smmu->context_map, smmu->num_context_banks));
+		return 0;
+	}
+
+	/* The global FSR is write-one-to-clear. Avoid a write with no faults. */
+	if (trace_reset)
+		dev_info(smmu->dev, "J8 SMMU reset: reading global fault status\n");
 	reg = readl_relaxed(ARM_SMMU_GR0_NS(smmu) + ARM_SMMU_GR0_sGFSR);
-	writel_relaxed(reg, ARM_SMMU_GR0_NS(smmu) + ARM_SMMU_GR0_sGFSR);
+	if (reg) {
+		if (trace_reset)
+			dev_info(smmu->dev, "J8 SMMU reset: clearing fault status %#x\n",
+				 reg);
+		writel_relaxed(reg, ARM_SMMU_GR0_NS(smmu) + ARM_SMMU_GR0_sGFSR);
+	}
 
 	/*
 	 * Reset stream mapping groups: Initial values mark all SMRn as
@@ -4064,9 +4279,18 @@ static void arm_smmu_device_reset(struct arm_smmu_device *smmu)
 		arm_smmu_context_bank_reset(smmu);
 	}
 
-	/* Invalidate the TLB, just in case */
+	if (trace_reset)
+		dev_info(smmu->dev, "J8 SMMU reset: invalidating hypervisor TLB entries\n");
 	writel_relaxed(0, gr0_base + ARM_SMMU_GR0_TLBIALLH);
+	if (trace_reset) {
+		dsb(sy);
+		dev_info(smmu->dev, "J8 SMMU reset: invalidating non-hypervisor TLB entries\n");
+	}
 	writel_relaxed(0, gr0_base + ARM_SMMU_GR0_TLBIALLNSNH);
+	if (trace_reset) {
+		dsb(sy);
+		dev_info(smmu->dev, "J8 SMMU reset: reading global control\n");
+	}
 
 	reg = readl_relaxed(ARM_SMMU_GR0_NS(smmu) + ARM_SMMU_GR0_sCR0);
 
@@ -4100,11 +4324,18 @@ static void arm_smmu_device_reset(struct arm_smmu_device *smmu)
 	reg |= sCR0_SHCFG_NSH << sCR0_SHCFG_SHIFT;
 
 	/* Push the button */
+	if (trace_reset)
+		dev_info(smmu->dev, "J8 SMMU reset: synchronizing global TLB\n");
 	arm_smmu_tlb_sync_global(smmu);
+	if (trace_reset)
+		dev_info(smmu->dev, "J8 SMMU reset: writing global control %#x\n", reg);
 	writel(reg, ARM_SMMU_GR0_NS(smmu) + ARM_SMMU_GR0_sCR0);
 
 	/* Manage any implementation defined features */
+	if (trace_reset)
+		dev_info(smmu->dev, "J8 SMMU reset: applying architecture reset\n");
 	arm_smmu_arch_device_reset(smmu);
+	return 0;
 }
 
 static int arm_smmu_id_size_to_bits(int size)
@@ -4171,6 +4402,12 @@ static int arm_smmu_alloc_cb(struct iommu_domain *domain,
 		return __arm_smmu_alloc_bitmap(smmu->context_map,
 						smmu->num_s2_context_banks,
 						smmu->num_context_banks);
+	}
+
+	if (arm_smmu_preserve_firmware_context(smmu)) {
+		/* Keep the firmware's reference to each static stream entry. */
+		mutex_unlock(&smmu->stream_map_mutex);
+		return cb >= 0 && cb < smmu->num_context_banks ? cb : -EINVAL;
 	}
 
 	for (i = 0; i < smmu->num_mapping_groups; i++) {
@@ -4567,14 +4804,26 @@ static int arm_smmu_device_cfg_probe(struct arm_smmu_device *smmu)
 				 sizeof(*smmu->cbs), GFP_KERNEL);
 	if (!smmu->cbs)
 		return -ENOMEM;
-	for (i = 0; i < smmu->num_context_banks; i++) {
-		void __iomem *cb_base;
+	/*
+	 * A static context layout can include banks reserved by firmware.
+	 * Preserve their ACTLR values and apply explicit settings only when
+	 * programming a context bank assigned to this driver.
+	 */
+	if (arm_smmu_is_static_cb(smmu)) {
+		dev_info(smmu->dev, "Preserving ACTLR for firmware-managed contexts (%u banks)\n",
+			 smmu->num_context_banks);
+	} else {
+		for (i = 0; i < smmu->num_context_banks; i++) {
+			void __iomem *cb_base = ARM_SMMU_CB(smmu, i);
 
-		cb_base = ARM_SMMU_CB(smmu, i);
-		smmu->cbs[i].actlr = readl_relaxed(cb_base + ARM_SMMU_CB_ACTLR);
+			smmu->cbs[i].actlr = readl_relaxed(cb_base + ARM_SMMU_CB_ACTLR);
+			smmu->cbs[i].has_actlr = true;
+		}
 	}
 
 	/* ID2 */
+	if (arm_smmu_is_static_cb(smmu))
+		dev_info(smmu->dev, "J8 SMMU probe: reading ID2\n");
 	id = readl_relaxed(gr0_base + ARM_SMMU_GR0_ID2);
 	size = arm_smmu_id_size_to_bits((id >> ID2_IAS_SHIFT) & ID2_IAS_MASK);
 	smmu->ipa_size = size;
@@ -4591,9 +4840,14 @@ static int arm_smmu_device_cfg_probe(struct arm_smmu_device *smmu)
 	 * descriptor format is in use, but since a) we don't know that yet,
 	 * and b) it can vary per context bank, this will have to do...
 	 */
+	if (arm_smmu_is_static_cb(smmu))
+		dev_info(smmu->dev, "J8 SMMU probe: ID2=%#x, setting DMA mask to %u bits\n",
+			 id, size);
 	if (dma_set_mask_and_coherent(smmu->dev, DMA_BIT_MASK(size)))
 		dev_warn(smmu->dev,
 			 "failed to set DMA mask for table walker\n");
+	if (arm_smmu_is_static_cb(smmu))
+		dev_info(smmu->dev, "J8 SMMU probe: DMA mask configured\n");
 
 	if (smmu->version < ARM_SMMU_V2) {
 		smmu->va_size = smmu->ipa_size;
@@ -4882,10 +5136,14 @@ static int arm_smmu_device_dt_probe(struct platform_device *pdev)
 	if (err)
 		goto out_power_off;
 
+	if (arm_smmu_is_static_cb(smmu))
+		dev_info(dev, "J8 SMMU probe: handing off firmware mappings\n");
 	err = arm_smmu_handoff_cbs(smmu);
 	if (err)
 		goto out_power_off;
 
+	if (arm_smmu_is_static_cb(smmu))
+		dev_info(dev, "J8 SMMU probe: parsing implementation registers\n");
 	err = arm_smmu_parse_impl_def_registers(smmu);
 	if (err)
 		goto out_power_off;
@@ -4914,6 +5172,8 @@ static int arm_smmu_device_dt_probe(struct platform_device *pdev)
 		}
 	}
 
+	if (arm_smmu_is_static_cb(smmu))
+		dev_info(dev, "J8 SMMU probe: initializing architecture\n");
 	err = arm_smmu_arch_init(smmu);
 	if (err)
 		goto out_power_off;
@@ -4921,6 +5181,8 @@ static int arm_smmu_device_dt_probe(struct platform_device *pdev)
 	iommu_device_set_ops(&smmu->iommu, &arm_smmu_ops);
 	iommu_device_set_fwnode(&smmu->iommu, dev->fwnode);
 
+	if (arm_smmu_is_static_cb(smmu))
+		dev_info(dev, "J8 SMMU probe: registering IOMMU\n");
 	err = iommu_device_register(&smmu->iommu);
 
 	if (err) {
@@ -4928,10 +5190,44 @@ static int arm_smmu_device_dt_probe(struct platform_device *pdev)
 		return err;
 	}
 	platform_set_drvdata(pdev, smmu);
-	arm_smmu_device_reset(smmu);
+	if (arm_smmu_is_static_cb(smmu))
+		dev_info(dev, "J8 SMMU probe: resetting controller\n");
+	err = arm_smmu_device_reset(smmu);
+	if (err) {
+		platform_set_drvdata(pdev, NULL);
+		iommu_device_unregister(&smmu->iommu);
+		goto out_power_off;
+	}
+	if (arm_smmu_is_static_cb(smmu))
+		dev_info(dev, "J8 SMMU probe: checking stream masks and interrupts\n");
 	arm_smmu_test_smr_masks(smmu);
 	arm_smmu_interrupt_selftest(smmu);
+	if (arm_smmu_is_static_cb(smmu))
+		dev_info(dev, "J8 SMMU probe: releasing probe power vote\n");
 	arm_smmu_power_off(smmu->pwr);
+
+	if (arm_smmu_has_firmware_gpu_cfg(smmu) && smmu->pwr->num_gdscs &&
+	    of_property_read_bool(dev->of_node, "qcom,enable-smmu-halt")) {
+		smmu->gpu_power_notifier.notifier_call = arm_smmu_gpu_power_event;
+		err = devm_regulator_register_notifier(smmu->pwr->gdscs[0].consumer,
+						       &smmu->gpu_power_notifier);
+		if (err) {
+			dev_err(dev, "Could not register GPU SMMU power notifier: %d\n", err);
+			platform_set_drvdata(pdev, NULL);
+			iommu_device_unregister(&smmu->iommu);
+			goto out_exit_power_resources;
+		}
+		dev_info(dev, "J8 GPU SMMU registered CX power notifier\n");
+		if (j8_hold_gpu_cx) {
+			struct regulator *supply = smmu->pwr->gdscs[0].consumer;
+
+			err = regulator_enable(supply);
+			if (!err)
+				err = devm_add_action_or_reset(dev, arm_smmu_release_gpu_cx,
+							       supply);
+			dev_info(dev, "J8 GPU CX diagnostic hold result=%d\n", err);
+		}
+	}
 
 	/*
 	 * For ACPI and generic DT bindings, an SMMU will be probed before
@@ -4981,8 +5277,9 @@ static int arm_smmu_device_remove(struct platform_device *pdev)
 
 	idr_destroy(&smmu->asid_idr);
 
-	/* Turn the thing off */
-	writel(sCR0_CLIENTPD, ARM_SMMU_GR0_NS(smmu) + ARM_SMMU_GR0_sCR0);
+	/* Leave firmware-managed global configuration to firmware. */
+	if (!arm_smmu_has_firmware_global_cfg(smmu))
+		writel(sCR0_CLIENTPD, ARM_SMMU_GR0_NS(smmu) + ARM_SMMU_GR0_sCR0);
 	arm_smmu_power_off(smmu->pwr);
 
 	arm_smmu_exit_power_resources(smmu->pwr);
@@ -4999,10 +5296,10 @@ static int __maybe_unused arm_smmu_pm_resume(struct device *dev)
 	if (ret)
 		return ret;
 
-	arm_smmu_device_reset(smmu);
+	ret = arm_smmu_device_reset(smmu);
 	arm_smmu_power_off(smmu->pwr);
 
-	return 0;
+	return ret;
 }
 
 static SIMPLE_DEV_PM_OPS(arm_smmu_pm_ops, NULL, arm_smmu_pm_resume);
@@ -5565,6 +5862,7 @@ static void qsmmuv500_init_cb(struct arm_smmu_domain *smmu_domain,
 		return;
 
 	cb->actlr = iommudata->actlr;
+	cb->has_actlr = true;
 	/*
 	 * Prefetch only works properly if the start and end of all
 	 * buffers in the page table are aligned to ARM_SMMU_MIN_IOVA_ALIGN.

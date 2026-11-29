@@ -1612,11 +1612,37 @@ int adreno_clear_pending_transactions(struct kgsl_device *device)
 	return ret;
 }
 
+static bool j8_adreno_step_trace __ro_after_init;
+
+static int __init setup_j8_adreno_step_trace(char *unused)
+{
+	j8_adreno_step_trace = of_machine_is_compatible("samsung,j8y18lte");
+	return 1;
+}
+__setup("j8_adreno_step_trace", setup_j8_adreno_step_trace);
+
+void kgsl_trace_adreno_stage(struct kgsl_device *device, const char *stage)
+{
+	if (!j8_adreno_step_trace)
+		return;
+
+	dev_info(device->dev, "J8 Adreno startup next: %s\n", stage);
+	/* Allow the existing boot logger to flush before entering the stage. */
+	msleep(2500);
+}
+
 static int adreno_init(struct kgsl_device *device)
 {
 	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
 	struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
+	bool trace_gpu = of_machine_is_compatible("samsung,j8y18lte");
 	int ret;
+
+	if (trace_gpu)
+		dev_info_once(device->dev, "Adreno first open\n");
+
+	if (!test_bit(ADRENO_DEVICE_INITIALIZED, &adreno_dev->priv))
+		kgsl_trace_adreno_stage(device, "initialize scratch storage");
 
 	if (!adreno_is_a3xx(adreno_dev))
 		kgsl_sharedmem_set(device, &device->scratch, 0, 0,
@@ -1639,19 +1665,28 @@ static int adreno_init(struct kgsl_device *device)
 	 * the user to try the open() again
 	 */
 
+	kgsl_trace_adreno_stage(device, "load microcode");
 	ret = gpudev->microcode_read(adreno_dev);
+	if (trace_gpu)
+		dev_info_once(device->dev, "Adreno microcode read: %d\n", ret);
 	if (ret)
 		return ret;
 
 	/* Put the GPU in a responsive state */
 	if (ADRENO_GPUREV(adreno_dev) < 600) {
 		/* No need for newer generation architectures */
+		kgsl_trace_adreno_stage(device, "power up for initialization");
 		ret = kgsl_pwrctrl_change_state(device, KGSL_STATE_AWARE);
+		if (trace_gpu)
+			dev_info_once(device->dev, "Adreno init power-up: %d\n", ret);
 		if (ret)
 			return ret;
 	}
 
+	kgsl_trace_adreno_stage(device, "initialize GPU page tables");
 	ret = adreno_iommu_init(adreno_dev);
+	if (trace_gpu)
+		dev_info_once(device->dev, "Adreno IOMMU initialization: %d\n", ret);
 	if (ret)
 		return ret;
 
@@ -1843,6 +1878,7 @@ static int _adreno_start(struct adreno_device *adreno_dev)
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
 	struct gmu_dev_ops *gmu_dev_ops = GMU_DEVICE_OPS(device);
+	bool trace_gpu = of_machine_is_compatible("samsung,j8y18lte");
 	int status = -EINVAL, ret;
 	unsigned int state = device->state;
 	bool regulator_left_on;
@@ -1866,6 +1902,8 @@ static int _adreno_start(struct adreno_device *adreno_dev)
 
 	/* Put the GPU in a responsive state */
 	status = kgsl_pwrctrl_change_state(device, KGSL_STATE_AWARE);
+	if (trace_gpu)
+		dev_info_once(device->dev, "Adreno start power-up: %d\n", status);
 	if (status)
 		goto error_pwr_off;
 
@@ -1900,6 +1938,8 @@ static int _adreno_start(struct adreno_device *adreno_dev)
 	adreno_ringbuffer_set_global(adreno_dev, 0);
 
 	status = kgsl_mmu_start(device);
+	if (trace_gpu)
+		dev_info_once(device->dev, "Adreno user page table start: %d\n", status);
 	if (status)
 		goto error_boot_oob_clear;
 
