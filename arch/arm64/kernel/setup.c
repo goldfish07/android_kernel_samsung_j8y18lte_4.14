@@ -20,6 +20,9 @@
 #include <linux/acpi.h>
 #include <linux/export.h>
 #include <linux/kernel.h>
+#include <linux/j8_boot_trace.h>
+#include <linux/kmsg_dump.h>
+#include <linux/sizes.h>
 #include <linux/stddef.h>
 #include <linux/ioport.h>
 #include <linux/delay.h>
@@ -46,6 +49,7 @@
 
 #include <asm/acpi.h>
 #include <asm/fixmap.h>
+#include <asm/io.h>
 #include <asm/cpu.h>
 #include <asm/cputype.h>
 #include <asm/elf.h>
@@ -256,6 +260,61 @@ u64 __cpu_logical_map[NR_CPUS] = { [0 ... NR_CPUS-1] = INVALID_HWID };
 
 void __init __weak init_random_pool(void) { }
 
+#ifdef J8_SETUP_ARCH_TRACE
+static void __init j8_setup_trace(char stage)
+{
+	/* Same first ramoops slot and uncompressed record as head.S. */
+	char note[] = "====0.000000-U\nJ8-4.14 setup_arch stage 0\n";
+	void __iomem *record = early_ioremap(0x86100000, PAGE_SIZE);
+
+	if (!record)
+		return;
+	note[sizeof(note) - 3] = stage;
+	memcpy_toio(record + 12, note, sizeof(note) - 1);
+	writel_relaxed(sizeof(note) - 1, record + 4);
+	writel_relaxed(sizeof(note) - 1, record + 8);
+	dsb(sy);
+	writel_relaxed(0x43474244, record);
+	dsb(sy);
+	early_iounmap(record, PAGE_SIZE);
+}
+#else
+static inline void j8_setup_trace(char stage) {}
+#endif
+
+#ifdef J8_START_KERNEL_TRACE
+static char j8_boot_log[SZ_32K] __initdata;
+
+void __init j8_boot_checkpoint(const char *stage)
+{
+	struct kmsg_dumper dumper = { .active = true };
+	void __iomem *record;
+	size_t header, length, total;
+
+	/*
+	 * Use the first J8 ramoops dmesg slot before its driver probes.
+	 * The bootloader and recovery preserve this region across resets.
+	 */
+	record = early_ioremap(0x86100000, sizeof(j8_boot_log) + 12);
+	if (!record)
+		return;
+
+	header = scnprintf(j8_boot_log, sizeof(j8_boot_log),
+			   "====0.000000-U\nJ8-4.14 kernel startup: %s\n", stage);
+	kmsg_dump_rewind(&dumper);
+	kmsg_dump_get_buffer(&dumper, true, j8_boot_log + header,
+			     sizeof(j8_boot_log) - header, &length);
+	total = header + length;
+	memcpy_toio(record + 12, j8_boot_log, total);
+	writel_relaxed(total, record + 4);
+	writel_relaxed(total, record + 8);
+	dsb(sy);
+	writel_relaxed(0x43474244, record);
+	dsb(sy);
+	early_iounmap(record, sizeof(j8_boot_log) + 12);
+}
+#endif
+
 void __init setup_arch(char **cmdline_p)
 {
 	pr_info("Boot CPU: AArch64 Processor [%08x]\n", read_cpuid_id());
@@ -270,8 +329,10 @@ void __init setup_arch(char **cmdline_p)
 
 	early_fixmap_init();
 	early_ioremap_init();
+	j8_setup_trace('5');
 
 	setup_machine_fdt(__fdt_pointer);
+	j8_setup_trace('6');
 
 	parse_early_param();
 
@@ -290,8 +351,10 @@ void __init setup_arch(char **cmdline_p)
 	xen_early_init();
 	efi_init();
 	arm64_memblock_init();
+	j8_setup_trace('7');
 
 	paging_init();
+	j8_setup_trace('8');
 
 	acpi_table_upgrade();
 
@@ -306,16 +369,20 @@ void __init setup_arch(char **cmdline_p)
 	kasan_init();
 
 	request_standard_resources();
+	j8_setup_trace('9');
 
 	early_ioremap_reset();
+	j8_boot_checkpoint("early ioremap reset");
 
 	if (acpi_disabled)
 		psci_dt_init();
 	else
 		psci_acpi_init();
+	j8_boot_checkpoint("PSCI initialized");
 
 	cpu_read_bootcpu_ops();
 	smp_init_cpus();
+	j8_boot_checkpoint("CPU topology initialized");
 	smp_build_mpidr_hash();
 
 #ifdef CONFIG_ARM64_SW_TTBR0_PAN
@@ -342,6 +409,7 @@ void __init setup_arch(char **cmdline_p)
 	}
 
 	init_random_pool();
+	j8_boot_checkpoint("setup_arch complete");
 }
 
 static int __init topology_init(void)

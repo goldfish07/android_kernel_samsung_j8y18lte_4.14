@@ -418,6 +418,7 @@ static __ref int watchdog_kthread(void *arg)
 		(struct msm_watchdog_data *)arg;
 	unsigned long delay_time = 0;
 	struct sched_param param = {.sched_priority = MAX_RT_PRIO-1};
+	unsigned int trace_pets = of_machine_is_compatible("samsung,j8y18lte") ? 3 : 0;
 	int ret, cpu;
 
 	sched_setscheduler(current, SCHED_FIFO, &param);
@@ -428,6 +429,8 @@ static __ref int watchdog_kthread(void *arg)
 		} while (ret != 0);
 
 		wdog_dd->thread_start = sched_clock();
+		if (trace_pets)
+			dev_info(wdog_dd->dev, "J8 watchdog service started\n");
 		for_each_cpu(cpu, cpu_present_mask)
 			wdog_dd->ping_start[cpu] = wdog_dd->ping_end[cpu] = 0;
 
@@ -445,6 +448,10 @@ static __ref int watchdog_kthread(void *arg)
 		if (enable) {
 			delay_time = msecs_to_jiffies(wdog_dd->pet_time);
 			pet_watchdog(wdog_dd);
+			if (trace_pets) {
+				dev_info(wdog_dd->dev, "J8 watchdog serviced\n");
+				trace_pets--;
+			}
 		}
 		/* Check again before scheduling
 		 * Could have been changed on other cpu

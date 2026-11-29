@@ -17,6 +17,7 @@
 #include <linux/buffer_head.h>
 #include <linux/falloc.h>
 #include <linux/sched/signal.h>
+#include <linux/pstore_ram.h>
 
 #include "internal.h"
 
@@ -689,16 +690,51 @@ int do_vfs_ioctl(struct file *filp, unsigned int fd, unsigned int cmd,
 	return error;
 }
 
+static void j8_store_graphics_ioctl(const char *name, unsigned int cmd,
+				    const char *stage, int result)
+{
+	char record[128];
+	int len;
+
+	if (!IS_BUILTIN(CONFIG_PSTORE_RAM))
+		return;
+
+	len = scnprintf(record, sizeof(record),
+			"\nJ8 graphics ioctl %s %s %s %#x result=%d\n",
+			current->comm, stage, name, cmd, result);
+	ramoops_console_write_buf(record, len);
+	wmb();
+}
+
 SYSCALL_DEFINE3(ioctl, unsigned int, fd, unsigned int, cmd, unsigned long, arg)
 {
 	int error;
 	struct fd f = fdget(fd);
+	bool trace, store_trace;
+	const char *name;
 
 	if (!f.file)
 		return -EBADF;
+	name = f.file->f_path.dentry->d_name.name;
+	trace = j8_trace_surfaceflinger_io() &&
+		S_ISCHR(file_inode(f.file)->i_mode) &&
+		(!strcmp(name, "kgsl-3d0") || !strcmp(name, "ion"));
+	store_trace = j8_trace_graphics_ioctl() &&
+		S_ISCHR(file_inode(f.file)->i_mode) &&
+		(!strcmp(name, "kgsl-3d0") || !strcmp(name, "ion") ||
+		 !strcmp(name, "fb0") || !strcmp(name, "fb1"));
+	if (trace)
+		pr_info("J8 display ioctl %pd %#x\n", f.file->f_path.dentry, cmd);
+	if (store_trace)
+		j8_store_graphics_ioctl(name, cmd, "enter", 0);
 	error = security_file_ioctl(f.file, cmd, arg);
 	if (!error)
 		error = do_vfs_ioctl(f.file, fd, cmd, arg);
+	if (trace)
+		pr_info("J8 display ioctl %pd %#x returned %d\n",
+			f.file->f_path.dentry, cmd, error);
+	if (store_trace)
+		j8_store_graphics_ioctl(name, cmd, "exit", error);
 	fdput(f);
 	return error;
 }

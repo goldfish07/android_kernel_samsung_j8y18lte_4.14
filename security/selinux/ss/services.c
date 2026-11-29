@@ -2090,12 +2090,16 @@ int security_load_policy(void *data, size_t len)
 		security_load_policycaps();
 		ss_initialized = 1;
 		seqno = ++latest_granting;
+		pr_info("SELinux: initial policy loaded, labeling mounted filesystems\n");
 		selinux_complete_init();
+		pr_info("SELinux: mounted filesystems labeled, resetting AVC\n");
 		avc_ss_reset(seqno);
+		pr_info("SELinux: AVC reset, notifying policy listeners\n");
 		selnl_notify_policyload(seqno);
 		selinux_status_update_policyload(seqno);
 		selinux_netlbl_cache_invalidate();
 		selinux_xfrm_notify_policyload();
+		pr_info("SELinux: initial policy activation complete\n");
 		goto out;
 	}
 

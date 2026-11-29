@@ -18,6 +18,9 @@ struct path;
 struct mount;
 struct shrink_control;
 
+bool j8_trace_surfaceflinger_io(void);
+bool j8_trace_graphics_ioctl(void);
+
 /*
  * block_dev.c
  */

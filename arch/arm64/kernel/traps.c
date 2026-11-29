@@ -546,6 +546,60 @@ asmlinkage void __exception do_sysinstr(unsigned int esr, struct pt_regs *regs)
 	do_undefinstr(regs);
 }
 
+#ifdef CONFIG_COMPAT
+#define PSTATE_IT_1_0_SHIFT	25
+#define PSTATE_IT_1_0_MASK	(0x3 << PSTATE_IT_1_0_SHIFT)
+#define PSTATE_IT_7_2_SHIFT	10
+#define PSTATE_IT_7_2_MASK	(0x3f << PSTATE_IT_7_2_SHIFT)
+
+asmlinkage void __exception do_cp15_64_instr_compat(unsigned int esr,
+						  struct pt_regs *regs)
+{
+	unsigned int rt, rt2, it = 0, cond = 0xe;
+	u64 value;
+
+	/* Emulate only the virtual counter read used by AArch32 processes. */
+	if ((esr & ESR_ELx_CP15_64_ISS_SYS_MASK) !=
+	    ESR_ELx_CP15_64_ISS_SYS_CNTVCT) {
+		do_undefinstr(regs);
+		return;
+	}
+
+	rt = (esr & ESR_ELx_CP15_64_ISS_RT_MASK) >> ESR_ELx_CP15_64_ISS_RT_SHIFT;
+	rt2 = (esr & ESR_ELx_CP15_64_ISS_RT2_MASK) >> ESR_ELx_CP15_64_ISS_RT2_SHIFT;
+	if (rt >= 15 || rt2 >= 15 || rt == rt2 ||
+	    (compat_thumb_mode(regs) && (rt == 13 || rt2 == 13))) {
+		do_undefinstr(regs);
+		return;
+	}
+
+	if (compat_thumb_mode(regs)) {
+		it = (regs->pstate & PSTATE_IT_1_0_MASK) >> PSTATE_IT_1_0_SHIFT;
+		it |= ((regs->pstate & PSTATE_IT_7_2_MASK) >> PSTATE_IT_7_2_SHIFT) << 2;
+		if (it)
+			cond = it >> 4;
+	}
+	if (esr & ESR_ELx_CV)
+		cond = (esr & ESR_ELx_COND_MASK) >> ESR_ELx_COND_SHIFT;
+
+	if (aarch32_opcode_cond_checks[cond](regs->pstate)) {
+		isb();
+		value = arch_counter_get_cntvct();
+		pt_regs_write_reg(regs, rt, lower_32_bits(value));
+		pt_regs_write_reg(regs, rt2, upper_32_bits(value));
+		pr_info_once("AArch32 virtual counter trap handled\n");
+	}
+
+	if (it) {
+		it = (it & 7) ? (it & 0xe0) | ((it << 1) & 0x1f) : 0;
+		regs->pstate &= ~PSR_AA32_IT_MASK;
+		regs->pstate |= (it << PSTATE_IT_1_0_SHIFT) & PSTATE_IT_1_0_MASK;
+		regs->pstate |= (it >> 2) << PSTATE_IT_7_2_SHIFT;
+	}
+	arm64_skip_faulting_instruction(regs, 4);
+}
+#endif
+
 long compat_arm_syscall(struct pt_regs *regs);
 
 asmlinkage long do_ni_syscall(struct pt_regs *regs)

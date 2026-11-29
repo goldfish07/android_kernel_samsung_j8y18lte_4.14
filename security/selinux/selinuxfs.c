@@ -531,6 +531,7 @@ out1:
 		"policy loaded auid=%u ses=%u",
 		from_kuid(&init_user_ns, audit_get_loginuid(current)),
 		audit_get_sessionid(current));
+	pr_info("SELinux: policy write returning %zd\n", length);
 out:
 	mutex_unlock(&sel_mutex);
 	vfree(data);

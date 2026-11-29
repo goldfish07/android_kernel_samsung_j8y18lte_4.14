@@ -58,6 +58,13 @@ static bool hung_task_call_panic;
 
 static struct task_struct *watchdog_task;
 
+static int __init hung_task_monitor_all(char *str)
+{
+	sysctl_hung_task_selective_monitoring = 0;
+	return 1;
+}
+__setup("hung_task_monitor_all", hung_task_monitor_all);
+
 /*
  * Should we panic (and reboot, if panic_timeout= is set) when a
  * hung task is detected:

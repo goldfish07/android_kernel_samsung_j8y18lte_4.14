@@ -24,6 +24,7 @@
 #include <linux/delay.h>
 #include <linux/ioport.h>
 #include <linux/init.h>
+#include <linux/j8_boot_trace.h>
 #include <linux/initrd.h>
 #include <linux/bootmem.h>
 #include <linux/acpi.h>
@@ -531,21 +532,27 @@ asmlinkage __visible void __init start_kernel(void)
 	page_address_init();
 	pr_notice("%s", linux_banner);
 	setup_arch(&command_line);
+	j8_boot_checkpoint("returned from setup_arch");
 	/*
 	 * Set up the the initial canary and entropy after arch
 	 * and after adding latent and command line entropy.
 	 */
 	add_latent_entropy();
 	add_device_randomness(command_line, strlen(command_line));
+	j8_boot_checkpoint("command line entropy added");
 	boot_init_stack_canary();
+	j8_boot_checkpoint("stack canary initialized");
 	mm_init_cpumask(&init_mm);
 	setup_command_line(command_line);
 	setup_nr_cpu_ids();
 	setup_per_cpu_areas();
+	j8_boot_checkpoint("per-CPU memory allocated");
 	smp_prepare_boot_cpu();	/* arch-specific boot-cpu hooks */
+	j8_boot_checkpoint("boot CPU prepared");
 	boot_cpu_hotplug_init();
 
 	build_all_zonelists(NULL);
+	j8_boot_checkpoint("memory zonelists built");
 	page_alloc_init();
 
 	pr_notice("Kernel command line: %s\n", boot_command_line);
@@ -570,6 +577,7 @@ asmlinkage __visible void __init start_kernel(void)
 	sort_main_extable();
 	trap_init();
 	mm_init();
+	j8_boot_checkpoint("memory allocator initialized");
 
 	ftrace_init();
 
@@ -582,6 +590,7 @@ asmlinkage __visible void __init start_kernel(void)
 	 * time - but meanwhile we still have a functioning scheduler.
 	 */
 	sched_init();
+	j8_boot_checkpoint("scheduler initialized");
 	/*
 	 * Disable preemption - early bootup scheduling is extremely
 	 * fragile until we cpu_idle() for the first time.
@@ -608,6 +617,7 @@ asmlinkage __visible void __init start_kernel(void)
 	/* init some links before init_ISA_irqs() */
 	early_irq_init();
 	init_IRQ();
+	j8_boot_checkpoint("interrupt controller initialized");
 	tick_init();
 	rcu_init_nohz();
 	init_timers();
@@ -615,6 +625,7 @@ asmlinkage __visible void __init start_kernel(void)
 	softirq_init();
 	timekeeping_init();
 	time_init();
+	j8_boot_checkpoint("timers initialized");
 	sched_clock_postinit();
 	printk_safe_init();
 	perf_event_init();
@@ -632,6 +643,7 @@ asmlinkage __visible void __init start_kernel(void)
 	 * this. But we do want output early, in case something goes wrong.
 	 */
 	console_init();
+	j8_boot_checkpoint("console initialized");
 	if (panic_later)
 		panic("Too many boot %s vars at `%s'", panic_later,
 		      panic_param);
@@ -669,6 +681,7 @@ asmlinkage __visible void __init start_kernel(void)
 	if (late_time_init)
 		late_time_init();
 	calibrate_delay();
+	j8_boot_checkpoint("delay calibration complete");
 	pidmap_init();
 	anon_vma_init();
 	acpi_early_init();
@@ -695,6 +708,7 @@ asmlinkage __visible void __init start_kernel(void)
 	delayacct_init();
 
 	check_bugs();
+	j8_boot_checkpoint("CPU boot checks complete");
 
 	acpi_subsystem_init();
 	arch_post_acpi_subsys_init();
@@ -705,6 +719,7 @@ asmlinkage __visible void __init start_kernel(void)
 	}
 
 	/* Do the rest non-__init'ed, we're now alive */
+	j8_boot_checkpoint("starting kernel threads");
 	rest_init();
 
 	prevent_tail_call_optimization();

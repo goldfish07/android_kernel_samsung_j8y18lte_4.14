@@ -17,6 +17,7 @@
 #include <linux/securebits.h>
 #include <linux/security.h>
 #include <linux/mount.h>
+#include <linux/pstore_ram.h>
 #include <linux/fcntl.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
@@ -31,6 +32,9 @@
 #include <linux/ima.h>
 #include <linux/dnotify.h>
 #include <linux/compat.h>
+#include <linux/delay.h>
+#include <linux/of.h>
+#include <linux/timekeeping.h>
 
 #include "internal.h"
 
@@ -1077,6 +1081,74 @@ struct file *filp_clone_open(struct file *oldfile)
 }
 EXPORT_SYMBOL(filp_clone_open);
 
+static bool j8_trace_display_io __ro_after_init;
+static bool j8_defer_adreno __ro_after_init;
+
+static int __init setup_j8_trace_display_io(char *unused)
+{
+	j8_trace_display_io = of_machine_is_compatible("samsung,j8y18lte");
+	return 1;
+}
+__setup("j8_trace_display_io", setup_j8_trace_display_io);
+
+static int __init setup_j8_defer_adreno(char *unused)
+{
+	j8_defer_adreno = of_machine_is_compatible("samsung,j8y18lte");
+	return 1;
+}
+__setup("j8_defer_adreno", setup_j8_defer_adreno);
+
+static void j8_defer_adreno_library(const char *path)
+{
+	const u64 start = 20 * (u64)NSEC_PER_SEC;
+	u64 now;
+
+	if (!j8_defer_adreno ||
+	    strcmp(path, "/vendor/lib64/egl/libEGL_adreno.so") ||
+	    strcmp(current->group_leader->comm, "surfaceflinger"))
+		return;
+
+	now = ktime_get_boot_ns();
+	if (now >= start)
+		return;
+
+	pr_info_once("J8 delaying SurfaceFlinger Adreno loading until 20 seconds\n");
+	msleep(DIV_ROUND_UP_ULL(start - now, NSEC_PER_MSEC));
+}
+
+bool j8_trace_surfaceflinger_io(void)
+{
+	return j8_trace_display_io &&
+	       !strcmp(current->group_leader->comm, "surfaceflinger") &&
+	       ktime_get_boot_ns() < 30 * (u64)NSEC_PER_SEC;
+}
+
+bool j8_trace_graphics_ioctl(void)
+{
+	u64 now;
+
+	if (!j8_trace_display_io)
+		return false;
+
+	now = ktime_get_boot_ns();
+	return now >= 30 * (u64)NSEC_PER_SEC &&
+	       now < 60 * (u64)NSEC_PER_SEC;
+}
+
+void j8_store_frame_stage(const char *stage)
+{
+	char record[128];
+	int len;
+
+	if (!IS_BUILTIN(CONFIG_PSTORE_RAM) || !j8_trace_graphics_ioctl())
+		return;
+
+	len = scnprintf(record, sizeof(record), "\nJ8 graphics stage %s\n", stage);
+	ramoops_console_write_buf(record, len);
+	wmb();
+}
+EXPORT_SYMBOL_GPL(j8_store_frame_stage);
+
 long do_sys_open(int dfd, const char __user *filename, int flags, umode_t mode)
 {
 	struct open_flags op;
@@ -1092,7 +1164,16 @@ long do_sys_open(int dfd, const char __user *filename, int flags, umode_t mode)
 
 	fd = get_unused_fd_flags(flags);
 	if (fd >= 0) {
-		struct file *f = do_filp_open(dfd, tmp, &op);
+		bool trace = j8_trace_surfaceflinger_io() &&
+			     (!strcmp(tmp->name, "/dev/ion") ||
+			      !strcmp(tmp->name, "/dev/kgsl-3d0") ||
+			      strstr(tmp->name, "/egl/"));
+		struct file *f;
+
+		if (trace)
+			pr_info("J8 display open %s\n", tmp->name);
+		j8_defer_adreno_library(tmp->name);
+		f = do_filp_open(dfd, tmp, &op);
 		if (IS_ERR(f)) {
 			put_unused_fd(fd);
 			fd = PTR_ERR(f);
@@ -1100,6 +1181,8 @@ long do_sys_open(int dfd, const char __user *filename, int flags, umode_t mode)
 			fsnotify_open(f);
 			fd_install(fd, f);
 		}
+		if (trace)
+			pr_info("J8 display open %s returned %d\n", tmp->name, fd);
 	}
 	putname(tmp);
 	return fd;

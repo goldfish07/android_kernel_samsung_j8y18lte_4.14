@@ -103,6 +103,47 @@ pe_header:
 
 	__INIT
 
+#ifdef J8_EARLY_BOOT_TRACE
+.Lj8_trace_record:
+	.ascii	"====0.000000-U\nJ8-4.14 early boot stage 0\n"
+.Lj8_trace_end:
+	.balign 4
+
+	/*
+	 * SM-J810G diagnostic build only. The first ramoops dmesg slot is
+	 * reserved in both the J8 boot and recovery device trees. Populate
+	 * its header and a short uncompressed record before enabling the MMU
+	 * so recovery can report the last checkpoint without a serial console.
+	 * Clobbers x9-x12 only, preserving the boot arguments.
+	 */
+	.macro j8_trace, stage
+	mov	x9, #0x86100000
+	adr	x10, .Lj8_trace_record
+	adr	x11, .Lj8_trace_end
+	add	x9, x9, #12
+.Lj8_trace_copy\@:
+	ldrb	w12, [x10], #1
+	strb	w12, [x9], #1
+	cmp	x10, x11
+	b.ne	.Lj8_trace_copy\@
+	mov	w12, #(0x30 + \stage)
+	strb	w12, [x9, #-2]
+	mov	x9, #0x86100000
+	adr	x10, .Lj8_trace_record
+	sub	x11, x11, x10
+	str	w11, [x9, #4]
+	str	w11, [x9, #8]
+	dsb	sy
+	movz	w12, #0x4244
+	movk	w12, #0x4347, lsl #16
+	str	w12, [x9]
+	dsb	sy
+	.endm
+#else
+	.macro j8_trace, stage
+	.endm
+#endif
+
 	/*
 	 * The following callee saved general purpose registers are used on the
 	 * primary lowlevel boot path:
@@ -114,12 +155,15 @@ pe_header:
 	 *  x19/x20    __primary_switch()         callee preserved temp registers
 	 */
 ENTRY(stext)
+	j8_trace 1
 	bl	preserve_boot_args
 	bl	el2_setup			// Drop to EL1, w0=cpu_boot_mode
+	j8_trace 2
 	adrp	x23, __PHYS_OFFSET
 	and	x23, x23, MIN_KIMG_ALIGN - 1	// KASLR offset, defaults to 0
 	bl	set_cpu_boot_mode_flag
 	bl	__create_page_tables
+	j8_trace 3
 	/*
 	 * The following calls CPU setup code, see arch/arm64/mm/proc.S for
 	 * details.
@@ -127,6 +171,7 @@ ENTRY(stext)
 	 * the TCR will have been set.
 	 */
 	bl	__cpu_setup			// initialise processor
+	j8_trace 4
 	b	__primary_switch
 ENDPROC(stext)
 

@@ -35,6 +35,8 @@
 #include <linux/pstore_ram.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/sizes.h>
+#include <linux/string.h>
 
 #define RAMOOPS_KERNMSG_HDR "===="
 #define MIN_MEM_SIZE 4096UL
@@ -721,7 +723,49 @@ static int ramoops_parse_dt(struct platform_device *pdev,
 void notrace ramoops_console_write_buf(const char *buf, size_t size)
 {
 	struct ramoops_context *cxt = &oops_cxt;
-	persistent_ram_write(cxt->cprz, buf, size);
+
+	if (cxt->cprz)
+		persistent_ram_write(cxt->cprz, buf, size);
+}
+
+static bool j8_keep_a506_console __ro_after_init;
+
+static int __init setup_j8_keep_a506_console(char *unused)
+{
+	j8_keep_a506_console = of_machine_is_compatible("samsung,j8y18lte");
+	return 1;
+}
+__setup("j8_keep_a506_console", setup_j8_keep_a506_console);
+
+static void ramoops_keep_a506_console(struct persistent_ram_zone *prz)
+{
+	static const char begin[] = "\nJ8 previous Adreno console begins\n";
+	static const char end[] = "\nJ8 previous Adreno console ends\n";
+	const char *tail;
+	size_t size, copied;
+
+	if (!j8_keep_a506_console || !prz)
+		return;
+
+	size = persistent_ram_old_size(prz);
+	if (!size)
+		return;
+
+	copied = min_t(size_t, size, SZ_64K);
+	tail = (const char *)persistent_ram_old(prz) + size - copied;
+	if (strnstr(tail, begin + 1, copied))
+		return;
+	if (!strnstr(tail, "read A506 status without RTB tracing", copied) &&
+	    !strnstr(tail, "J8 A506 GPU MMIO entry", copied) &&
+	    !strnstr(tail, "J8 Adreno checkpoint:", copied) &&
+	    !strnstr(tail, "J8 graphics ioctl ", copied) &&
+	    !strnstr(persistent_ram_old(prz), "Linux version 4.14.214-j8-bringup",
+		     size))
+		return;
+
+	persistent_ram_write(prz, begin, sizeof(begin) - 1);
+	persistent_ram_write(prz, tail, copied);
+	persistent_ram_write(prz, end, sizeof(end) - 1);
 }
 
 static int ramoops_probe(struct platform_device *pdev)
@@ -853,6 +897,8 @@ static int ramoops_probe(struct platform_device *pdev)
 		pr_err("registering with pstore failed\n");
 		goto fail_buf;
 	}
+
+	ramoops_keep_a506_console(cxt->cprz);
 
 	/*
 	 * Update the module parameter variables as well so they are visible

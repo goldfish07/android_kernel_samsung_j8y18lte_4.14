@@ -219,6 +219,13 @@
 		(((e) & ESR_ELx_SYS64_ISS_OP2_MASK) >>		\
 		 ESR_ELx_SYS64_ISS_OP2_SHIFT))
 
+#define ESR_ELx_CP15_64_ISS_RT_SHIFT	5
+#define ESR_ELx_CP15_64_ISS_RT_MASK	(UL(0x1f) << ESR_ELx_CP15_64_ISS_RT_SHIFT)
+#define ESR_ELx_CP15_64_ISS_RT2_SHIFT	10
+#define ESR_ELx_CP15_64_ISS_RT2_MASK	(UL(0x1f) << ESR_ELx_CP15_64_ISS_RT2_SHIFT)
+#define ESR_ELx_CP15_64_ISS_SYS_MASK	((UL(0xf) << 16) | (UL(0xf) << 1) | 1)
+#define ESR_ELx_CP15_64_ISS_SYS_CNTVCT	((UL(1) << 16) | (UL(14) << 1) | 1)
+
 #ifndef __ASSEMBLY__
 #include <asm/types.h>
 

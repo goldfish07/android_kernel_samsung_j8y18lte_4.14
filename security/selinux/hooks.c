@@ -29,6 +29,7 @@
 #include <linux/kernel.h>
 #include <linux/tracehook.h>
 #include <linux/errno.h>
+#include <linux/sched/debug.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
 #include <linux/lsm_hooks.h>
@@ -86,6 +87,7 @@
 #include <linux/msg.h>
 #include <linux/shm.h>
 #include <linux/bpf.h>
+#include <linux/workqueue.h>
 
 #include "avc.h"
 #include "objsec.h"
@@ -518,6 +520,8 @@ static int sb_finish_set_opts(struct super_block *sb)
 	struct superblock_security_struct *sbsec = sb->s_security;
 	struct dentry *root = sb->s_root;
 	struct inode *root_inode = d_backing_inode(root);
+	bool trace_sysfs = !strcmp(sb->s_type->name, "sysfs");
+	unsigned int inodes = 0;
 	int rc = 0;
 
 	if (sbsec->behavior == SECURITY_FS_USE_XATTR) {
@@ -560,7 +564,11 @@ static int sb_finish_set_opts(struct super_block *sb)
 		sbsec->flags &= ~SBLABEL_MNT;
 
 	/* Initialize the root inode. */
+	if (trace_sysfs)
+		pr_info("SELinux: labeling sysfs root inode\n");
 	rc = inode_doinit_with_dentry(root_inode, root);
+	if (trace_sysfs)
+		pr_info("SELinux: sysfs root labeling returned %d\n", rc);
 
 	/* Initialize any other inodes associated with the superblock, e.g.
 	   inodes created prior to initial policy load or inodes created
@@ -575,6 +583,9 @@ next_inode:
 		struct inode *inode = isec->inode;
 		list_del_init(&isec->list);
 		spin_unlock(&sbsec->isec_lock);
+		if (trace_sysfs && (++inodes == 1 || !(inodes % 256)))
+			pr_info("SELinux: labeling queued sysfs inode %u\n",
+				inodes);
 		inode = igrab(inode);
 		if (inode) {
 			if (!IS_PRIVATE(inode))
@@ -6738,8 +6749,30 @@ static __init int selinux_init(void)
 
 static void delayed_superblock_init(struct super_block *sb, void *unused)
 {
-	superblock_doinit(sb, NULL);
+	int err;
+
+	pr_info("SELinux: labeling %s (%s)\n", sb->s_id, sb->s_type->name);
+	err = superblock_doinit(sb, NULL);
+	pr_info("SELinux: label setup for %s returned %d\n", sb->s_id, err);
 }
+
+static void selinux_boot_dump_init(struct work_struct *work)
+{
+	struct task_struct *task;
+
+	rcu_read_lock();
+	task = find_task_by_vpid(1);
+	if (task)
+		get_task_struct(task);
+	rcu_read_unlock();
+	if (task) {
+		pr_info("SELinux: initial policy labeling is still running\n");
+		sched_show_task(task);
+		put_task_struct(task);
+	}
+}
+
+static DECLARE_DELAYED_WORK(selinux_boot_dump_work, selinux_boot_dump_init);
 
 void selinux_complete_init(void)
 {
@@ -6747,7 +6780,9 @@ void selinux_complete_init(void)
 
 	/* Set up any superblocks initialized prior to the policy load. */
 	printk(KERN_DEBUG "SELinux:  Setting up existing superblocks.\n");
+	queue_delayed_work(system_unbound_wq, &selinux_boot_dump_work, 2 * HZ);
 	iterate_supers(delayed_superblock_init, NULL);
+	cancel_delayed_work_sync(&selinux_boot_dump_work);
 }
 
 /* SELinux requires early initialization in order to label
