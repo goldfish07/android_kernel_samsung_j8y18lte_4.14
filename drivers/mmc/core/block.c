@@ -38,6 +38,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/ioprio.h>
 #include <linux/idr.h>
+#include <linux/of.h>
 #include <linux/debugfs.h>
 #include <linux/sched/debug.h>
 
@@ -875,6 +876,7 @@ out:
 static int mmc_blk_ioctl_rpmb_cmd(struct block_device *bdev,
 	struct mmc_ioc_rpmb __user *ic_ptr)
 {
+	static atomic_t traced_requests = ATOMIC_INIT(0);
 	struct mmc_blk_ioc_rpmb_data *idata;
 	struct mmc_blk_data *md;
 	struct mmc_card *card = NULL;
@@ -884,6 +886,7 @@ static int mmc_blk_ioctl_rpmb_cmd(struct block_device *bdev,
 	struct scatterlist sg;
 	int err = 0, i = 0;
 	u32 status = 0;
+	bool trace_rpmb;
 
 	/* The caller must have CAP_SYS_RAWIO */
 	if (!capable(CAP_SYS_RAWIO))
@@ -907,6 +910,11 @@ static int mmc_blk_ioctl_rpmb_cmd(struct block_device *bdev,
 		err = PTR_ERR(card);
 		goto idata_free;
 	}
+
+	trace_rpmb = of_machine_is_compatible("samsung,j8y18lte") &&
+		     atomic_inc_return(&traced_requests) <= 8;
+	if (trace_rpmb)
+		dev_info(mmc_dev(card->host), "J8 RPMB request acquiring host\n");
 
 	/*
 	 * Ensure rpmb_req_pending flag is synchronized between multiple
@@ -936,6 +944,9 @@ static int mmc_blk_ioctl_rpmb_cmd(struct block_device *bdev,
 	}
 
 	err = mmc_blk_part_switch(card, md->part_type);
+	if (trace_rpmb)
+		dev_info(mmc_dev(card->host), "J8 RPMB partition switch: %d\n",
+			 err);
 	if (err)
 		goto cmd_rel_host;
 
@@ -980,6 +991,9 @@ static int mmc_blk_ioctl_rpmb_cmd(struct block_device *bdev,
 
 		mrq.cmd = &cmd;
 
+		if (trace_rpmb)
+			dev_info(mmc_dev(card->host), "J8 RPMB command %u\n",
+				 cmd.opcode);
 		err = mmc_set_blockcount(card, data.blocks,
 				curr_cmd->write_flag & (1 << 31));
 		if (err)
@@ -1029,6 +1043,9 @@ static int mmc_blk_ioctl_rpmb_cmd(struct block_device *bdev,
 
 cmd_rel_host:
 	mmc_put_card(card);
+	if (trace_rpmb)
+		dev_info(mmc_dev(card->host), "J8 RPMB request complete: %d\n",
+			 err);
 	atomic_set(&card->host->rpmb_req_pending, 0);
 	mutex_unlock(&card->host->rpmb_req_mutex);
 

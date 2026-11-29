@@ -1069,6 +1069,13 @@ static void sdhci_prepare_data(struct sdhci_host *host, struct mmc_command *cmd)
 static inline bool sdhci_auto_cmd12(struct sdhci_host *host,
 				    struct mmc_request *mrq)
 {
+	const struct mmc_card *card = host->mmc->card;
+
+	/* RPMB requests use a separate CMD23 to set their block count. */
+	if (card && mmc_card_mmc(card) &&
+	    card->part_curr == EXT_CSD_PART_CONFIG_ACC_RPMB)
+		return false;
+
 	return !mrq->sbc && (host->flags & SDHCI_AUTO_CMD12) &&
 	       !mrq->cap_cmd_during_tfr;
 }

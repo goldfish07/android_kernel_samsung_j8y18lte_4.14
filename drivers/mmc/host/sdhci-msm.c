@@ -355,6 +355,9 @@ module_param(disable_slots, int, 0644);
 static bool nocmdq;
 module_param(nocmdq, bool, 0644);
 
+static bool j8_emmc_adma32;
+module_param(j8_emmc_adma32, bool, 0444);
+
 enum vdd_io_level {
 	/* set vdd_io_data->low_vol_level */
 	VDD_IO_LOW,
@@ -4677,7 +4680,7 @@ static void sdhci_msm_cmdq_init(struct sdhci_host *host,
 	struct sdhci_msm_host *msm_host = pltfm_host->priv;
 
 	if (nocmdq) {
-		dev_dbg(&pdev->dev, "CMDQ disabled via cmdline\n");
+		dev_info(&pdev->dev, "CMDQ disabled via kernel command line\n");
 		return;
 	}
 
@@ -5163,7 +5166,14 @@ static int sdhci_msm_probe(struct platform_device *pdev)
 		}
 	}
 
-	if ((sdhci_readl(host, SDHCI_CAPABILITIES) & SDHCI_CAN_64BIT) &&
+	if (j8_emmc_adma32 && nocmdq && msm_host->pdata->nonremovable &&
+	    of_machine_is_compatible("samsung,j8y18lte")) {
+		host->quirks2 |= SDHCI_QUIRK2_BROKEN_64_BIT_DMA;
+		dev_info(&pdev->dev, "J8 eMMC using 32-bit DMA descriptors\n");
+	}
+
+	if (!(host->quirks2 & SDHCI_QUIRK2_BROKEN_64_BIT_DMA) &&
+		(sdhci_readl(host, SDHCI_CAPABILITIES) & SDHCI_CAN_64BIT) &&
 		(dma_supported(mmc_dev(host->mmc), DMA_BIT_MASK(64)))) {
 		host->dma_mask = DMA_BIT_MASK(64);
 		mmc_dev(host->mmc)->dma_mask = &host->dma_mask;
