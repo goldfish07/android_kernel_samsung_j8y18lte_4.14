@@ -437,6 +437,9 @@ struct mdss_dsi_ctrl_pdata {
 	int mode_gpio;
 	int intf_mux_gpio;
 	int bklt_ctrl;	/* backlight ctrl */
+	const u8 *j8_aid_table;
+	u8 j8_aid_index[256];
+	u8 j8_aid_last_step;
 	bool pwm_pmi;
 	int pwm_period;
 	int pwm_pmic_gpio;

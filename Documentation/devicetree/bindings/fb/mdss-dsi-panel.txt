@@ -196,6 +196,9 @@ Optional properties:
 					"bl_ctrl_dcs" = Backlight controlled by DCS commands.
 					"bl_ctrl_tlmm_gpio" = Backlight controlled by TLMM GPIO.
 					other: Unknown backlight control. (default)
+- samsung,j8-aid-backlight:		Use the stock AID dimming table for a Galaxy J8 AMOLED panel
+					with DCS backlight control. Requires
+					samsung,aid_subdivision_tx_cmds_revA with 256 B2 commands.
 - qcom,mdss-dsi-bl-pwm-pmi:		Boolean to indicate that PWM control is through second pmic chip.
 - qcom,mdss-dsi-bl-pmic-bank-select:	LPG channel for backlight.
 					Required if blpmiccontroltype is PWM
