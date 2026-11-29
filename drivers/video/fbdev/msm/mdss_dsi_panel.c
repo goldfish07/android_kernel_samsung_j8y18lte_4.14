@@ -210,6 +210,92 @@ static void mdss_dsi_panel_cmds_send(struct mdss_dsi_ctrl_pdata *ctrl,
 	mdss_dsi_cmdlist_put(ctrl, &cmdreq);
 }
 
+#define J8_AID_PAYLOAD_SIZE	3
+#define J8_AID_RECORD_SIZE	(sizeof(struct dsi_ctrl_hdr) + J8_AID_PAYLOAD_SIZE)
+
+static void mdss_dsi_j8_parse_aid(struct device_node *node,
+				struct mdss_dsi_ctrl_pdata *ctrl)
+{
+	static const u8 header[] = {
+		DTYPE_GEN_LWRITE, 1, 0, 0, 0, 0, J8_AID_PAYLOAD_SIZE, 0xb2
+	};
+	const u8 *table, *record;
+	unsigned int step, best = U16_MAX;
+	u8 best_index = 0;
+	int len;
+
+	if (!of_property_read_bool(node, "samsung,j8-aid-backlight"))
+		return;
+
+	table = of_get_property(node, "samsung,aid_subdivision_tx_cmds_revA",
+				&len);
+	if (!table || len != ARRAY_SIZE(ctrl->j8_aid_index) * J8_AID_RECORD_SIZE)
+		goto invalid_table;
+
+	/*
+	 * The stock table assumes gamma also changes between luminance
+	 * steps. Keep the panel's initial gamma and skip AID increases
+	 * that would otherwise reverse the brightness slider.
+	 */
+	for (step = 0; step < ARRAY_SIZE(ctrl->j8_aid_index); step++) {
+		unsigned int aid;
+
+		record = table + step * J8_AID_RECORD_SIZE;
+		if (memcmp(record, header, sizeof(header)))
+			goto invalid_table;
+		aid = record[J8_AID_RECORD_SIZE - 2] << 8 |
+		      record[J8_AID_RECORD_SIZE - 1];
+		if (aid < best) {
+			best = aid;
+			best_index = step;
+		}
+		ctrl->j8_aid_index[step] = best_index;
+	}
+
+	if (!best_index)
+		goto invalid_table;
+	ctrl->j8_aid_last_step = best_index;
+	ctrl->j8_aid_table = table;
+	return;
+
+invalid_table:
+	pr_warn("J8 AMOLED: invalid panel AID table\n");
+}
+
+static void mdss_dsi_j8_set_aid(struct mdss_dsi_ctrl_pdata *ctrl, u32 level)
+{
+	static char unlock[] = { 0xf0, 0x5a, 0x5a };
+	static char latch[] = { 0xf7, 0x03 };
+	static char lock[] = { 0xf0, 0xa5, 0xa5 };
+	unsigned int step, index;
+	char *aid;
+	int ret;
+	struct dsi_cmd_desc cmds[] = {
+		{ { DTYPE_GEN_LWRITE, 0, 0, 0, 0, sizeof(unlock) }, unlock },
+		{ { DTYPE_GEN_LWRITE, 0, 0, 0, 0, J8_AID_PAYLOAD_SIZE }, NULL },
+		{ { DTYPE_GEN_LWRITE, 0, 0, 0, 0, sizeof(latch) }, latch },
+		{ { DTYPE_GEN_LWRITE, 1, 0, 0, 0, sizeof(lock) }, lock },
+	};
+	struct dcs_cmd_req req = {
+		.cmds = cmds,
+		.cmds_cnt = ARRAY_SIZE(cmds),
+		.flags = CMD_REQ_COMMIT | CMD_REQ_LP_MODE,
+	};
+
+	step = DIV_ROUND_CLOSEST(min(level, 255U) * ctrl->j8_aid_last_step,
+				 255U);
+	index = ctrl->j8_aid_index[step];
+	aid = (char *)ctrl->j8_aid_table + index * J8_AID_RECORD_SIZE +
+	      sizeof(struct dsi_ctrl_hdr);
+	cmds[1].payload = aid;
+
+	ret = mdss_dsi_cmdlist_put(ctrl, &req);
+	if (ret < 0)
+		pr_warn_ratelimited("J8 AMOLED: brightness command failed: %d\n", ret);
+	else
+		pr_info_once("J8 AMOLED: panel AID brightness control active\n");
+}
+
 static char led_pwm1[2] = {0x51, 0x0};	/* DTYPE_DCS_WRITE1 */
 static struct dsi_cmd_desc backlight_cmd = {
 	{DTYPE_DCS_WRITE1, 1, 0, 0, 1, sizeof(led_pwm1)},
@@ -225,6 +311,11 @@ static void mdss_dsi_panel_bklt_dcs(struct mdss_dsi_ctrl_pdata *ctrl, int level)
 	if (pinfo->dcs_cmd_by_left) {
 		if (ctrl->ndx != DSI_CTRL_LEFT)
 			return;
+	}
+
+	if (ctrl->j8_aid_table) {
+		mdss_dsi_j8_set_aid(ctrl, level);
+		return;
 	}
 
 	pr_debug("%s: level=%d\n", __func__, level);
@@ -2935,6 +3026,7 @@ int mdss_dsi_panel_init(struct device_node *node,
 	pinfo->is_lpm_mode = false;
 	pinfo->esd_rdy = false;
 	pinfo->persist_mode = false;
+	mdss_dsi_j8_parse_aid(node, ctrl_pdata);
 
 	ctrl_pdata->on = mdss_dsi_panel_on;
 	ctrl_pdata->post_panel_on = mdss_dsi_post_panel_on;

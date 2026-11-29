@@ -89,6 +89,7 @@
 };
 
 &ss_dsi_panel_S6E8AA5X01_AMS561RA01_HD {
+	samsung,j8-aid-backlight;
 	qcom,mdss-dsi-bl-pmic-control-type = "bl_ctrl_dcs";
 	qcom,mdss-dsi-bl-min-level = <1>;
 	qcom,mdss-dsi-bl-max-level = <365>;
@@ -101,6 +102,7 @@
 };
 
 &ss_dsi_panel_S6E8AA5X01_AMS604RM01_HD {
+	samsung,j8-aid-backlight;
 	qcom,mdss-dsi-bl-pmic-control-type = "bl_ctrl_dcs";
 	qcom,mdss-dsi-bl-min-level = <1>;
 	qcom,mdss-dsi-bl-max-level = <365>;
