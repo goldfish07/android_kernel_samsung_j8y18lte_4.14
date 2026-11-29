@@ -174,7 +174,9 @@ struct qcom_smd_endpoint {
 /**
  * struct qcom_smd_channel - smd channel struct
  * @edge:		qcom_smd_edge this channel is living on
- * @qsdev:		reference to a associated smd client device
+ * @qsept:		reference to the associated SMD endpoint
+ * @registered:		true when a client device has been registered
+ * @local_initiate:	true when the local processor must open the channel
  * @name:		name of the channel
  * @state:		local state of the channel
  * @remote_state:	remote state of the channel
@@ -196,6 +198,7 @@ struct qcom_smd_channel {
 
 	struct qcom_smd_endpoint *qsept;
 	bool registered;
+	bool local_initiate;
 
 	char *name;
 	enum smd_channel_state state;
@@ -1037,6 +1040,7 @@ static struct qcom_smd_channel *qcom_smd_create_channel(struct qcom_smd_edge *ed
 							char *name)
 {
 	struct qcom_smd_channel *channel;
+	struct device_node *node;
 	size_t fifo_size;
 	size_t info_size;
 	void *fifo_base;
@@ -1094,6 +1098,11 @@ static struct qcom_smd_channel *qcom_smd_create_channel(struct qcom_smd_edge *ed
 	channel->tx_fifo = fifo_base;
 	channel->rx_fifo = fifo_base + fifo_size;
 	channel->fifo_size = fifo_size;
+
+	node = qcom_smd_match_channel(edge->of_node, channel->name);
+	channel->local_initiate = of_property_read_bool(node,
+						       "qcom,smd-local-initiate");
+	of_node_put(node);
 
 	qcom_smd_channel_reset(channel);
 
@@ -1190,8 +1199,7 @@ static void qcom_channel_state_worker(struct work_struct *work)
 	unsigned long flags;
 
 	/*
-	 * Register a device for any closed channel where the remote processor
-	 * is showing interest in opening the channel.
+	 * Register closed channels with a remote or local open request.
 	 */
 	spin_lock_irqsave(&edge->channels_lock, flags);
 	list_for_each_entry(channel, &edge->channels, list) {
@@ -1199,7 +1207,8 @@ static void qcom_channel_state_worker(struct work_struct *work)
 			continue;
 
 		remote_state = GET_RX_CHANNEL_INFO(channel, state);
-		if (remote_state != SMD_CHANNEL_OPENING &&
+		if (!channel->local_initiate &&
+		    remote_state != SMD_CHANNEL_OPENING &&
 		    remote_state != SMD_CHANNEL_OPENED)
 			continue;
 

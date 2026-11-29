@@ -1590,9 +1590,11 @@ static int __get_smem_state(struct subsys_desc *desc, const char *prop,
 
 	if (of_find_property(dnode, "qcom,smem-states", NULL)) {
 		desc->state = qcom_smem_state_get(desc->dev, prop, smem_bit);
-		if (IS_ERR_OR_NULL(desc->state)) {
-			pr_err("Could not get smem-states %s\n", prop);
-			return -ENXIO;
+		if (IS_ERR(desc->state)) {
+			int ret = PTR_ERR(desc->state);
+
+			desc->state = NULL;
+			return ret;
 		}
 		return 0;
 	}

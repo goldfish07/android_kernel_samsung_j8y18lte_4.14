@@ -63,6 +63,12 @@
 #define SMSM_DEFAULT_NUM_ENTRIES	8
 #define SMSM_DEFAULT_NUM_HOSTS		3
 
+#define SMSM_INIT			BIT(0)
+#define SMSM_SMDINIT			BIT(3)
+#define SMSM_RESET			BIT(6)
+#define SMSM_INIT_MASK			(SMSM_INIT | SMSM_SMDINIT)
+#define SMSM_MODEM_NOTIFY_MASK		(SMSM_INIT_MASK | SMSM_RESET)
+
 struct smsm_entry;
 struct smsm_host;
 
@@ -102,6 +108,7 @@ struct qcom_smsm {
  * struct smsm_entry - per remote processor entry context
  * @smsm:	back-reference to driver context
  * @domain:	IRQ domain for this entry, if representing a remote system
+ * @legacy_init_handshake: reflect firmware's INIT and SMDINIT state bits
  * @irq_enabled: bitmap of which state bits IRQs are enabled
  * @irq_rising:	bitmap tracking if rising bits should be propagated
  * @irq_falling: bitmap tracking if falling bits should be propagated
@@ -114,6 +121,7 @@ struct smsm_entry {
 	struct qcom_smsm *smsm;
 
 	struct irq_domain *domain;
+	bool legacy_init_handshake;
 	DECLARE_BITMAP(irq_enabled, 32);
 	DECLARE_BITMAP(irq_rising, 32);
 	DECLARE_BITMAP(irq_falling, 32);
@@ -215,6 +223,14 @@ static irqreturn_t smsm_intr(int irq, void *data)
 	changed = val ^ entry->last_value;
 	entry->last_value = val;
 
+	if (entry->legacy_init_handshake) {
+		if (val & SMSM_RESET)
+			smsm_update_bits(entry->smsm, SMSM_INIT_MASK, 0);
+		else if (val & SMSM_INIT)
+			smsm_update_bits(entry->smsm, val & SMSM_INIT_MASK,
+					 val & SMSM_INIT_MASK);
+	}
+
 	for_each_set_bit(i, entry->irq_enabled, 32) {
 		if (!(changed & BIT(i)))
 			continue;
@@ -252,6 +268,8 @@ static void smsm_mask_irq(struct irq_data *irqd)
 	if (entry->subscription) {
 		val = readl(entry->subscription + smsm->local_host);
 		val &= ~BIT(irq);
+		if (entry->legacy_init_handshake)
+			val |= SMSM_MODEM_NOTIFY_MASK;
 		writel(val, entry->subscription + smsm->local_host);
 	}
 
@@ -571,10 +589,15 @@ static int qcom_smsm_probe(struct platform_device *pdev)
 
 		entry->smsm = smsm;
 		entry->remote_state = states + id;
+		entry->legacy_init_handshake =
+			of_property_read_bool(node, "qcom,legacy-init-handshake");
 
-		/* Setup subscription pointers and unsubscribe to any kicks */
+		/* Listen for modem boot notifications before PIL starts it. */
 		entry->subscription = intr_mask + id * smsm->num_hosts;
-		writel(0, entry->subscription + smsm->local_host);
+		if (entry->legacy_init_handshake)
+			smsm_update_bits(smsm, SMSM_INIT_MASK, 0);
+		writel(entry->legacy_init_handshake ? SMSM_MODEM_NOTIFY_MASK : 0,
+		       entry->subscription + smsm->local_host);
 
 		ret = smsm_inbound_entry(smsm, entry, node);
 		if (ret < 0)

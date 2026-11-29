@@ -74,6 +74,12 @@ important.
 		    to signal changes of its state bits
 
 
+- qcom,legacy-init-handshake:
+	Usage: optional for the modem entry
+	Value type: <empty>
+	Definition: reflect INIT and SMDINIT from modem firmware that requires
+		    an AP acknowledgement before it finishes booting
+
 = EXAMPLE
 The following example shows the SMEM setup for controlling properties of the
 wireless processor, defined from the 8974 apps processor's point-of-view. It

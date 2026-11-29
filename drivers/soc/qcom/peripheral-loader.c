@@ -1346,10 +1346,11 @@ int pil_boot(struct pil_desc *desc)
 	trace_pil_event("before_load_seg", desc);
 
 	/**
-	 * Fallback to serial loading of blobs if the
-	 * workqueue creatation failed during module init.
+	 * Some modem firmware requires serial verification of its segments.
+	 * Also use serial loading if creating the workqueue failed.
 	 */
-	if (pil_wq) {
+	if (pil_wq && !of_property_read_bool(desc->dev->of_node,
+					     "qcom,sequential-fw-load")) {
 		ret = pil_load_segs(desc);
 		if (ret)
 			goto err_deinit_image;
@@ -1689,13 +1690,12 @@ static int __init msm_pil_init(void)
 	for (i = 0; i < resource_size(&res)/sizeof(u32); i++)
 		writel_relaxed(0, pil_info_base + (i * sizeof(u32)));
 
-	/* Get Global minidump ToC*/
-	g_md_toc = qcom_smem_get(QCOM_SMEM_HOST_ANY, SBL_MINIDUMP_SMEM_ID,
-				 &size);
-	pr_debug("Minidump: g_md_toc is %pa\n", &g_md_toc);
-	if (PTR_ERR(g_md_toc) == -EPROBE_DEFER) {
-		pr_err("SMEM is not initialized.\n");
-		return -EPROBE_DEFER;
+	/* The J8 bootloader predates the shared minidump table. */
+	if (!of_machine_is_compatible("samsung,j8y18lte")) {
+		g_md_toc = qcom_smem_get(QCOM_SMEM_HOST_ANY,
+					SBL_MINIDUMP_SMEM_ID, &size);
+		if (IS_ERR(g_md_toc))
+			g_md_toc = NULL;
 	}
 
 	minidump_debug = map_prop(MINIDUMP_DEBUG_PROP);

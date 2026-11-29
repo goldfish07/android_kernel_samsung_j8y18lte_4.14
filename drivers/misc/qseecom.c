@@ -8996,6 +8996,7 @@ static int qseecom_probe(struct platform_device *pdev)
 	struct device *class_dev;
 	struct qseecom_command_scm_resp resp;
 	struct qseecom_ce_info_use *pce_info_use = NULL;
+	struct msm_bus_scale_pdata *bus_pdata;
 
 	qseecom.qsee_bw_count = 0;
 	qseecom.qsee_perf_client = 0;
@@ -9246,6 +9247,20 @@ static int qseecom_probe(struct platform_device *pdev)
 	}
 
 	if (qseecom.support_bus_scaling) {
+		bus_pdata = msm_bus_cl_get_pdata(pdev);
+		if (!bus_pdata) {
+			pr_err("missing QSEECOM bus scaling data\n");
+			rc = -EINVAL;
+			goto exit_deinit_clock;
+		}
+		qseecom.qsee_perf_client = msm_bus_scale_register_client(bus_pdata);
+		if (!qseecom.qsee_perf_client) {
+			pr_info("QSEECOM bus client registration pending\n");
+			rc = -EPROBE_DEFER;
+			goto exit_deinit_clock;
+		}
+		pr_info("registered QSEECOM bus client %u\n",
+			qseecom.qsee_perf_client);
 		init_timer(&(qseecom.bw_scale_down_timer));
 		INIT_WORK(&qseecom.bw_inactive_req_ws,
 					qseecom_bw_inactive_req_work);
@@ -9289,6 +9304,10 @@ exit_kill_unreg_lsnr_kthread:
 	kthread_stop(qseecom.unregister_lsnr_kthread_task);
 
 exit_deinit_clock:
+	if (qseecom.qsee_perf_client) {
+		msm_bus_scale_unregister_client(qseecom.qsee_perf_client);
+		qseecom.qsee_perf_client = 0;
+	}
 	__qseecom_deinit_clk(CLK_QSEE);
 	if ((qseecom.qsee.instance != qseecom.ce_drv.instance) &&
 		(qseecom.support_pfe || qseecom.support_fde))
@@ -9360,15 +9379,16 @@ static int qseecom_remove(struct platform_device *pdev)
 	if (qseecom.qseos_version > QSEEE_VERSION_00)
 		qseecom_unload_commonlib_image();
 
-	if (qseecom.qsee_perf_client)
+	if (qseecom.support_bus_scaling) {
+		del_timer_sync(&qseecom.bw_scale_down_timer);
+		cancel_work_sync(&qseecom.bw_inactive_req_ws);
+	}
+
+	if (qseecom.qsee_perf_client) {
 		msm_bus_scale_client_update_request(qseecom.qsee_perf_client,
 									0);
-	if (pdev->dev.platform_data != NULL)
 		msm_bus_scale_unregister_client(qseecom.qsee_perf_client);
-
-	if (qseecom.support_bus_scaling) {
-		cancel_work_sync(&qseecom.bw_inactive_req_ws);
-		del_timer_sync(&qseecom.bw_scale_down_timer);
+		qseecom.qsee_perf_client = 0;
 	}
 
 	if (qseecom.ce_info.fde) {
