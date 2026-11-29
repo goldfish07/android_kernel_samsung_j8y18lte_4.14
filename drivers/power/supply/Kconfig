@@ -8,6 +8,13 @@ menuconfig POWER_SUPPLY
 
 if POWER_SUPPLY
 
+config BATTERY_J8_SM5708
+	tristate "Samsung Galaxy J8 SM5708 fuel gauge"
+	depends on I2C
+	help
+	  Report battery capacity, voltage and current from the calibrated
+	  Galaxy J8 fuel gauge using read-only telemetry.
+
 config POWER_SUPPLY_DEBUG
 	bool "Power supply debug"
 	help
