@@ -279,7 +279,8 @@ static void mdss_dsi_j8_set_aid(struct mdss_dsi_ctrl_pdata *ctrl, u32 level)
 	struct dcs_cmd_req req = {
 		.cmds = cmds,
 		.cmds_cnt = ARRAY_SIZE(cmds),
-		.flags = CMD_REQ_COMMIT | CMD_REQ_LP_MODE,
+		/* Samsung sends brightness packets in high-speed mode during video. */
+		.flags = CMD_REQ_COMMIT | CMD_REQ_HS_MODE,
 	};
 
 	step = DIV_ROUND_CLOSEST(min(level, 255U) * ctrl->j8_aid_last_step,
@@ -290,10 +291,11 @@ static void mdss_dsi_j8_set_aid(struct mdss_dsi_ctrl_pdata *ctrl, u32 level)
 	cmds[1].payload = aid;
 
 	ret = mdss_dsi_cmdlist_put(ctrl, &req);
-	if (ret < 0)
+	if (ret <= 0)
 		pr_warn_ratelimited("J8 AMOLED: brightness command failed: %d\n", ret);
 	else
-		pr_info_once("J8 AMOLED: panel AID brightness control active\n");
+		pr_info_ratelimited("J8 AMOLED: level %u, AID %02x%02x, sent %d bytes\n",
+				    level, (u8)aid[1], (u8)aid[2], ret);
 }
 
 static char led_pwm1[2] = {0x51, 0x0};	/* DTYPE_DCS_WRITE1 */
