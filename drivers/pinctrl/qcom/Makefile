@@ -26,3 +26,4 @@ obj-$(CONFIG_PINCTRL_TRINKET) += pinctrl-trinket.o
 obj-$(CONFIG_PINCTRL_SDXPRAIRIE) += pinctrl-sdxprairie.o
 obj-$(CONFIG_PINCTRL_SDMMAGPIE) += pinctrl-sdmmagpie.o
 obj-$(CONFIG_PINCTRL_SLPI) 	+= pinctrl-slpi.o
+obj-$(CONFIG_PINCTRL_MSM8953) += pinctrl-msm8953.o

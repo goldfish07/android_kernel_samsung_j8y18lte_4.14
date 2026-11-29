@@ -1016,6 +1016,27 @@ config REGULATOR_CPR
 	  to voltage value before writing to a voltage regulator API, such as
 	  that provided by spm-regulator driver.
 
+config REGULATOR_CPR3
+	bool "Qualcomm CPR3 regulator core"
+	depends on OF
+	help
+	  Support voltage regulators that use Qualcomm Core Power Reduction.
+
+config REGULATOR_CPR4_APSS
+	bool "Qualcomm CPR4 APSS regulator"
+	depends on OF
+	select REGULATOR_CPR3
+	select MSM_APM
+	help
+	  Support fuse-derived CPU voltage corners and closed-loop voltage
+	  control on Qualcomm APSS processors.
+
+config REGULATOR_MSM_GFX_LDO
+	tristate "Qualcomm graphics LDO regulator"
+	depends on OF
+	help
+	  Support the internal graphics regulator and its voltage corners.
+
 config REGULATOR_MEM_ACC
 	tristate "QTI Memory accelerator regulator driver"
 	help

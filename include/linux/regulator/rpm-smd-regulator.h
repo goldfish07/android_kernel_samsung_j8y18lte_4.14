@@ -107,6 +107,7 @@ int rpm_regulator_set_mode(struct rpm_regulator *regulator,
 				enum rpm_regulator_mode mode);
 
 int __init rpm_smd_regulator_driver_init(void);
+void rpm_smd_trace_cx_vote(void);
 
 #else
 
@@ -128,6 +129,7 @@ static inline int rpm_regulator_set_mode(struct rpm_regulator *regulator,
 				enum rpm_regulator_mode mode) { return 0; }
 
 static inline int __init rpm_smd_regulator_driver_init(void) { return 0; }
+static inline void rpm_smd_trace_cx_vote(void) { }
 
 #endif /* CONFIG_REGULATOR_RPM_SMD */
 

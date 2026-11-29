@@ -30,6 +30,8 @@
 
 #include "clk.h"
 
+#ifdef CONFIG_COMMON_CLK
+
 static DEFINE_SPINLOCK(enable_lock);
 static DEFINE_MUTEX(prepare_lock);
 
@@ -4488,6 +4490,7 @@ int clk_notifier_unregister(struct clk *clk, struct notifier_block *nb)
 	return ret;
 }
 EXPORT_SYMBOL_GPL(clk_notifier_unregister);
+#endif /* CONFIG_COMMON_CLK */
 
 #ifdef CONFIG_OF
 /**
@@ -4503,12 +4506,16 @@ struct of_clk_provider {
 
 	struct device_node *node;
 	struct clk *(*get)(struct of_phandle_args *clkspec, void *data);
+#ifdef CONFIG_COMMON_CLK
 	struct clk_hw *(*get_hw)(struct of_phandle_args *clkspec, void *data);
+#endif
 	void *data;
 };
 
+#ifdef CONFIG_COMMON_CLK
 static const struct of_device_id __clk_of_table_sentinel
 	__used __section(__clk_of_table_end);
+#endif
 
 static LIST_HEAD(of_clk_providers);
 static DEFINE_MUTEX(of_clk_mutex);
@@ -4520,6 +4527,7 @@ struct clk *of_clk_src_simple_get(struct of_phandle_args *clkspec,
 }
 EXPORT_SYMBOL_GPL(of_clk_src_simple_get);
 
+#ifdef CONFIG_COMMON_CLK
 struct clk_hw *of_clk_hw_simple_get(struct of_phandle_args *clkspec, void *data)
 {
 	return data;
@@ -4554,6 +4562,7 @@ of_clk_hw_onecell_get(struct of_phandle_args *clkspec, void *data)
 	return hw_data->hws[idx];
 }
 EXPORT_SYMBOL_GPL(of_clk_hw_onecell_get);
+#endif
 
 /**
  * of_clk_add_provider() - Register a clock provider for a node
@@ -4590,6 +4599,7 @@ int of_clk_add_provider(struct device_node *np,
 }
 EXPORT_SYMBOL_GPL(of_clk_add_provider);
 
+#ifdef CONFIG_COMMON_CLK
 /**
  * of_clk_add_hw_provider() - Register a clock provider for a node
  * @np: Device node pointer associated with clock provider
@@ -4656,6 +4666,8 @@ int devm_of_clk_add_hw_provider(struct device *dev,
 }
 EXPORT_SYMBOL_GPL(devm_of_clk_add_hw_provider);
 
+#endif /* CONFIG_COMMON_CLK */
+
 /**
  * of_clk_del_provider() - Remove a previously registered clock provider
  * @np: Device node pointer associated with clock provider
@@ -4677,6 +4689,7 @@ void of_clk_del_provider(struct device_node *np)
 }
 EXPORT_SYMBOL_GPL(of_clk_del_provider);
 
+#ifdef CONFIG_COMMON_CLK
 static int devm_clk_provider_match(struct device *dev, void *res, void *data)
 {
 	struct device_node **np = res;
@@ -4712,13 +4725,16 @@ __of_clk_get_hw_from_provider(struct of_clk_provider *provider,
 		return ERR_CAST(clk);
 	return __clk_get_hw(clk);
 }
+#endif /* CONFIG_COMMON_CLK */
 
 struct clk *__of_clk_get_from_provider(struct of_phandle_args *clkspec,
 				       const char *dev_id, const char *con_id)
 {
 	struct of_clk_provider *provider;
 	struct clk *clk = ERR_PTR(-EPROBE_DEFER);
+#ifdef CONFIG_COMMON_CLK
 	struct clk_hw *hw;
+#endif
 
 	if (!clkspec)
 		return ERR_PTR(-EINVAL);
@@ -4727,8 +4743,12 @@ struct clk *__of_clk_get_from_provider(struct of_phandle_args *clkspec,
 	mutex_lock(&of_clk_mutex);
 	list_for_each_entry(provider, &of_clk_providers, link) {
 		if (provider->node == clkspec->np) {
+#ifdef CONFIG_COMMON_CLK
 			hw = __of_clk_get_hw_from_provider(provider, clkspec);
 			clk = __clk_create_clk(hw, dev_id, con_id);
+#else
+			clk = provider->get(clkspec, provider->data);
+#endif
 		}
 
 		if (!IS_ERR(clk)) {
@@ -4826,7 +4846,9 @@ const char *of_clk_get_parent_name(struct device_node *np, int index)
 			else
 				clk_name = NULL;
 		} else {
+#if defined(CONFIG_COMMON_CLK) || defined(CONFIG_COMMON_CLK_MSM)
 			clk_name = __clk_get_name(clk);
+#endif
 			clk_put(clk);
 		}
 	}
@@ -4858,6 +4880,7 @@ int of_clk_parent_fill(struct device_node *np, const char **parents,
 }
 EXPORT_SYMBOL_GPL(of_clk_parent_fill);
 
+#ifdef CONFIG_COMMON_CLK
 struct clock_provider {
 	of_clk_init_cb_t clk_init_cb;
 	struct device_node *np;
@@ -5008,4 +5031,5 @@ void __init of_clk_init(const struct of_device_id *matches)
 			force = true;
 	}
 }
-#endif
+#endif /* CONFIG_COMMON_CLK */
+#endif /* CONFIG_OF */

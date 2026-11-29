@@ -79,6 +79,33 @@ enum rpm_regulator_param_index {
 	RPM_REGULATOR_PARAM_MAX,
 };
 
+/* Most recent PM8953 S2 transaction for the SDM450 graphics trace. */
+static DEFINE_SPINLOCK(rpm_smd_cx_vote_lock);
+static struct {
+	u32 enable;
+	u32 level;
+	u32 floor;
+	u32 changed;
+	bool wait_for_ack;
+	int result;
+} rpm_smd_cx_vote;
+
+void rpm_smd_trace_cx_vote(void)
+{
+	unsigned long flags;
+	typeof(rpm_smd_cx_vote) vote;
+
+	spin_lock_irqsave(&rpm_smd_cx_vote_lock, flags);
+	vote = rpm_smd_cx_vote;
+	spin_unlock_irqrestore(&rpm_smd_cx_vote_lock, flags);
+
+	if (vote.changed)
+		pr_info("J8 CX vote: enable=%u level=%u floor=%u changed=%#x wait_ack=%u result=%d\n",
+			vote.enable, vote.level, vote.floor, vote.changed,
+			vote.wait_for_ack, vote.result);
+}
+EXPORT_SYMBOL_GPL(rpm_smd_trace_cx_vote);
+
 enum rpm_regulator_smps_mode {
 	RPM_REGULATOR_SMPS_MODE_AUTO	= 0,
 	RPM_REGULATOR_SMPS_MODE_IPEAK	= 1,
@@ -665,6 +692,19 @@ static int rpm_vreg_aggregate_requests(struct rpm_regulator *regulator)
 					modified_active);
 		rc = rpm_vreg_send_request(regulator, RPM_SET_ACTIVE,
 						wait_for_ack);
+		if (rpm_vreg->resource_id == 2 &&
+		    !strcmp(rpm_vreg->resource_name, "smpa")) {
+			unsigned long flags;
+
+			spin_lock_irqsave(&rpm_smd_cx_vote_lock, flags);
+			rpm_smd_cx_vote.enable = param_active[RPM_REGULATOR_PARAM_ENABLE];
+			rpm_smd_cx_vote.level = param_active[RPM_REGULATOR_PARAM_LEVEL];
+			rpm_smd_cx_vote.floor = param_active[RPM_REGULATOR_PARAM_FLOOR_LEVEL];
+			rpm_smd_cx_vote.changed = modified_active;
+			rpm_smd_cx_vote.wait_for_ack = wait_for_ack;
+			rpm_smd_cx_vote.result = rc;
+			spin_unlock_irqrestore(&rpm_smd_cx_vote_lock, flags);
+		}
 		if (rc)
 			return rc;
 		rpm_vreg->aggr_req_active.valid |= modified_active;

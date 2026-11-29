@@ -1072,5 +1072,21 @@ struct dentry *clk_debugfs_add_file(struct clk_hw *hw, char *name, umode_t mode,
 				void *data, const struct file_operations *fops);
 #endif
 
+#else
+struct clk;
+struct of_device_id;
+
+#ifdef CONFIG_COMMON_CLK_MSM
+const char *__clk_get_name(const struct clk *clk);
+#endif
+
+#ifdef CONFIG_OF
+void of_clk_del_provider(struct device_node *np);
+unsigned int of_clk_get_parent_count(struct device_node *np);
+const char *of_clk_get_parent_name(struct device_node *np, int index);
+#endif
+
+static inline void of_clk_init(const struct of_device_id *matches) {}
+
 #endif /* CONFIG_COMMON_CLK */
 #endif /* CLK_PROVIDER_H */
